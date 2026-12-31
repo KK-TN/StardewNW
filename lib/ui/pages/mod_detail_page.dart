@@ -237,6 +237,21 @@ class _ModDetailPageState extends State<ModDetailPage> {
           downloadManager: widget.downloadManager,
           settingsService: widget.settingsService,
           installerService: widget.installerService,
+          onOpenModDetail: (targetModId) {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => ModDetailPage(
+                  modId: targetModId,
+                  settingsService: widget.settingsService,
+                  apiService: widget.apiService,
+                  compatService: widget.compatService,
+                  translationService: widget.translationService,
+                  installerService: widget.installerService,
+                  downloadManager: widget.downloadManager,
+                ),
+              ),
+            );
+          },
         ),
       ),
     );

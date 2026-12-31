@@ -1,7 +1,9 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stardew_nw/models/mod_models.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
+import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
 import 'package:stardew_nw/utils/bbcode_parser.dart';
@@ -174,6 +176,146 @@ Fixed a crash in 1.6.
         createdAt: null,
       );
       expect(svc.lookupForMod(atra).platformSupport, ModPlatformSupport.pcOnly);
+    });
+  });
+
+  group('SettingsService 按账号独立分仓与云端快照双向合并测试', () {
+    test('退出账号数据自动封存、重登100%恢复、多账号严格隔离，且支持跨设备快照合并', () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = SettingsService();
+      await svc.init();
+
+      const modA = NexusMod(
+        modId: 1915,
+        name: 'Content Patcher',
+        summary: 'Core framework',
+        description: '',
+        author: 'Pathoschild',
+        version: '2.9.0',
+        pictureUrl: '',
+        endorsements: 1000,
+        downloads: 5000,
+        categoryName: 'Modding Tools',
+        updatedAt: null,
+        createdAt: null,
+      );
+      const modB = NexusMod(
+        modId: 3753,
+        name: 'Stardew Valley Expanded',
+        summary: 'Huge expansion',
+        description: '',
+        author: 'FlashShifter',
+        version: '1.15.0',
+        pictureUrl: '',
+        endorsements: 2000,
+        downloads: 9000,
+        categoryName: 'Expansions',
+        updatedAt: null,
+        createdAt: null,
+      );
+
+      // 1. 登录账号 Alice 并写入收藏、浏览历史与下载记录
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: true,
+          isWebLoggedIn: true,
+          userId: 1001,
+          username: 'Alice',
+        ),
+      );
+      await svc.toggleFavorite(modA);
+      await svc.recordModVisit(modA, zhTitle: '内容修补程序');
+      await svc.addDownloadRecord(
+        DownloadedModRecord(
+          modId: 1915,
+          fileId: 888,
+          modName: '内容修补程序',
+          fileName: 'ContentPatcher-2.9.0.zip',
+          localPath: '/fake/cp.zip',
+          downloadedAt: DateTime(2026, 12, 31, 12, 0),
+          installed: true,
+        ),
+      );
+      expect(svc.isFavorite(1915), isTrue);
+      expect(svc.browsingHistory.length, 1);
+      expect(svc.downloads.length, 1);
+
+      // 2. 退出登录后切回游客仓，Alice 的数据不串到游客或他人账号
+      await svc.logoutUser();
+      expect(svc.activeAccountKey, 'guest');
+      expect(svc.isFavorite(1915), isFalse);
+      expect(svc.browsingHistory, isEmpty);
+      expect(svc.downloads, isEmpty);
+
+      // 3. 登录另一个账号 Bob，严格隔离
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: true,
+          isWebLoggedIn: true,
+          userId: 2002,
+          username: 'Bob',
+        ),
+      );
+      await svc.toggleFavorite(modB);
+      expect(svc.isFavorite(3753), isTrue);
+      expect(svc.isFavorite(1915), isFalse);
+
+      // 4. 重新登录回 Alice，之前封存的收藏/历史/下载记录 100% 恢复
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: true,
+          isWebLoggedIn: true,
+          userId: 1001,
+          username: 'Alice',
+        ),
+      );
+      expect(svc.isFavorite(1915), isTrue);
+      expect(svc.isFavorite(3753), isFalse);
+      expect(svc.browsingHistory.length, 1);
+      expect(svc.downloads.length, 1);
+
+      // 5. 模拟跨设备（手机端）同步来的云端快照双向智能合并
+      final remoteSnapshot = {
+        'schemaVersion': 1,
+        'accountKey': 'uid_1001',
+        'favorites': [
+          {
+            'modId': 3753,
+            'name': 'Stardew Valley Expanded',
+            'summary': 'Expansion',
+            'savedAt': '2026-12-31T15:00:00Z',
+          },
+        ],
+        'history': [
+          {
+            'modId': 3753,
+            'name': '星露谷扩展',
+            'visitedAt': '2026-12-31T15:00:00Z',
+          },
+        ],
+        'downloads': [
+          {
+            'modId': 3753,
+            'fileId': 999,
+            'modName': '星露谷扩展',
+            'fileName': 'SVE-1.15.zip',
+            'localPath': '/other_device/SVE.zip',
+            'downloadedAt': '2026-12-31T15:00:00Z',
+            'installed': true,
+          },
+        ],
+      };
+
+      final stats = await svc.mergeAccountSnapshot(remoteSnapshot);
+      expect(stats.addedFavorites, 1);
+      expect(stats.addedHistory, 1);
+      expect(stats.addedDownloads, 1);
+      expect(svc.favoriteItems.length, 2);
+      expect(svc.browsingHistory.length, 2);
+      expect(svc.downloads.length, 2);
+      // 来自另一台设备的文件在当前磁盘不存在，localPath 应被置空为云端记录以便前端引导重下
+      final syncedSve = svc.downloads.firstWhere((d) => d.modId == 3753);
+      expect(syncedSve.localPath, isEmpty);
     });
   });
 }

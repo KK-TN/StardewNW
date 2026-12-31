@@ -1,9 +1,25 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/mod_models.dart';
 
-/// 本地配置、N 网账号信息、收藏夹与下载记录持久化管理服务
+/// 账号快照合并结果统计
+class AccountMergeStats {
+  const AccountMergeStats({
+    required this.addedFavorites,
+    required this.addedHistory,
+    required this.addedDownloads,
+  });
+
+  final int addedFavorites;
+  final int addedHistory;
+  final int addedDownloads;
+
+  int get totalAdded => addedFavorites + addedHistory + addedDownloads;
+}
+
+/// 本地配置、N 网账号信息、按账号独立分仓的收藏清单/浏览历史/下载记录与 WebDAV 配置管理服务
 class SettingsService extends ChangeNotifier {
   static const _kIsPremium = 'is_premium_account';
   static const _kApiKey = 'nexus_api_key';
@@ -15,30 +31,50 @@ class SettingsService extends ChangeNotifier {
   static const _kDarkMode = 'dark_mode';
   static const _kOnlyCompat16 = 'only_compat_16';
   static const _kShowAdult = 'show_adult_content';
-  static const _kFavorites = 'favorite_mods_v1';
-  static const _kDownloads = 'downloaded_mods_v1';
   static const _kUserProfile = 'nexus_user_profile_v1';
-  static const _kHistory = 'browsing_history_v1';
+  static const _kWebDavConfig = 'webdav_sync_config_v1';
+
+  // 旧版全局键（升级 v1.7.0 时自动迁移到当前账号分仓，绝不丢失已有数据）
+  static const _kLegacyFavorites = 'favorite_mods_v1';
+  static const _kLegacyDownloads = 'downloaded_mods_v1';
+  static const _kLegacyHistory = 'browsing_history_v1';
+  static const _kLegacyMigrated = 'account_bucket_migrated_v1';
 
   SharedPreferences? _prefs;
   AppSettings _settings = const AppSettings();
   NexusUserProfile _userProfile = const NexusUserProfile();
+  WebDavSyncConfig _webDavConfig = const WebDavSyncConfig();
+
+  // 当前激活账号分仓内存态
+  String _activeBucketKey = 'guest';
   final Map<int, Map<String, dynamic>> _favorites = {};
   final List<DownloadedModRecord> _downloads = [];
   final List<Map<String, dynamic>> _history = [];
 
+  /// 外部监听回调：账号数据变更时通知自动云同步服务（带防抖）
+  VoidCallback? onAccountDataMutated;
+
+  /// 外部监听回调：登录或切换账号后触发自动从云端拉取合并
+  VoidCallback? onAccountSwitched;
+
   AppSettings get settings => _settings;
   NexusUserProfile get userProfile => _userProfile;
+  WebDavSyncConfig get webDavConfig => _webDavConfig;
+  String get activeAccountKey => _activeBucketKey;
   List<DownloadedModRecord> get downloads => List.unmodifiable(_downloads);
   List<Map<String, dynamic>> get browsingHistory => List.unmodifiable(_history);
 
-  /// 所有已收藏 MOD 的基本信息列表
+  /// 所有已收藏 MOD 的基本信息列表（按最近收藏倒序）
   List<Map<String, dynamic>> get favoriteItems =>
       _favorites.values.toList().reversed.toList();
 
-  /// 初始化并从本地磁盘加载设置
-  Future<void> init() async {
-    _prefs = await SharedPreferences.getInstance();
+  String _favKey(String bucket) => 'acct_${bucket}_favorites_v1';
+  String _histKey(String bucket) => 'acct_${bucket}_history_v1';
+  String _dlKey(String bucket) => 'acct_${bucket}_downloads_v1';
+
+  /// 初始化并从本地磁盘加载全局设置与当前账号独立分仓数据
+  Future<void> init({SharedPreferences? prefsOverride}) async {
+    _prefs = prefsOverride ?? await SharedPreferences.getInstance();
     _settings = AppSettings(
       isPremiumAccount: _prefs?.getBool(_kIsPremium) ?? false,
       nexusApiKey: _prefs?.getString(_kApiKey) ?? '',
@@ -52,35 +88,6 @@ class SettingsService extends ChangeNotifier {
       showAdultContent: _prefs?.getBool(_kShowAdult) ?? false,
     );
 
-    final favRaw = _prefs?.getString(_kFavorites);
-    if (favRaw != null && favRaw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(favRaw) as List<dynamic>;
-        for (final item in decoded) {
-          if (item is Map<String, dynamic> && item['modId'] != null) {
-            final id = int.tryParse(item['modId'].toString());
-            if (id != null) {
-              _favorites[id] = item;
-            }
-          }
-        }
-      } catch (_) {}
-    }
-
-    final dlRaw = _prefs?.getString(_kDownloads);
-    if (dlRaw != null && dlRaw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(dlRaw) as List<dynamic>;
-        _downloads
-          ..clear()
-          ..addAll(
-            decoded
-                .whereType<Map<String, dynamic>>()
-                .map(DownloadedModRecord.fromJson),
-          );
-      } catch (_) {}
-    }
-
     final userRaw = _prefs?.getString(_kUserProfile);
     if (userRaw != null && userRaw.isNotEmpty) {
       try {
@@ -91,20 +98,127 @@ class SettingsService extends ChangeNotifier {
       } catch (_) {}
     }
 
-    final histRaw = _prefs?.getString(_kHistory);
-    if (histRaw != null && histRaw.isNotEmpty) {
+    final webDavRaw = _prefs?.getString(_kWebDavConfig);
+    if (webDavRaw != null && webDavRaw.isNotEmpty) {
       try {
-        final decoded = jsonDecode(histRaw) as List<dynamic>;
-        _history
-          ..clear()
-          ..addAll(decoded.whereType<Map<String, dynamic>>());
+        final decoded = jsonDecode(webDavRaw);
+        if (decoded is Map<String, dynamic>) {
+          _webDavConfig = WebDavSyncConfig.fromJson(decoded);
+        }
       } catch (_) {}
     }
+
+    _activeBucketKey = _userProfile.accountStorageKey;
+    await _migrateLegacyGlobalDataIfNeeded(_activeBucketKey);
+    _loadBucketIntoMemory(_activeBucketKey);
 
     notifyListeners();
   }
 
-  /// 记录一次 MOD 浏览历史（自动去重并置顶，最多保留 80 条）
+  /// 平滑迁移旧版全局收藏/历史/下载记录到当前账号分仓，升级零丢失
+  Future<void> _migrateLegacyGlobalDataIfNeeded(String targetBucket) async {
+    if (_prefs?.getBool(_kLegacyMigrated) == true) return;
+
+    final legacyFav = _prefs?.getString(_kLegacyFavorites);
+    final legacyHist = _prefs?.getString(_kLegacyHistory);
+    final legacyDl = _prefs?.getString(_kLegacyDownloads);
+
+    if (legacyFav != null &&
+        legacyFav.isNotEmpty &&
+        (_prefs?.getString(_favKey(targetBucket))?.isEmpty ?? true)) {
+      await _prefs?.setString(_favKey(targetBucket), legacyFav);
+    }
+    if (legacyHist != null &&
+        legacyHist.isNotEmpty &&
+        (_prefs?.getString(_histKey(targetBucket))?.isEmpty ?? true)) {
+      await _prefs?.setString(_histKey(targetBucket), legacyHist);
+    }
+    if (legacyDl != null &&
+        legacyDl.isNotEmpty &&
+        (_prefs?.getString(_dlKey(targetBucket))?.isEmpty ?? true)) {
+      await _prefs?.setString(_dlKey(targetBucket), legacyDl);
+    }
+    await _prefs?.setBool(_kLegacyMigrated, true);
+  }
+
+  /// 检查某个账号分仓是否存在任何已保存记录
+  bool _bucketHasAnyData(String bucket) {
+    final f = _prefs?.getString(_favKey(bucket)) ?? '';
+    final h = _prefs?.getString(_histKey(bucket)) ?? '';
+    final d = _prefs?.getString(_dlKey(bucket)) ?? '';
+    return (f.length > 2) || (h.length > 2) || (d.length > 2);
+  }
+
+  /// 从磁盘将指定账号分仓载入内存
+  void _loadBucketIntoMemory(String bucket) {
+    _activeBucketKey = bucket;
+    _favorites.clear();
+    _history.clear();
+    _downloads.clear();
+
+    final favRaw = _prefs?.getString(_favKey(bucket));
+    if (favRaw != null && favRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(favRaw) as List<dynamic>;
+        for (final item in decoded) {
+          if (item is Map<String, dynamic> && item['modId'] != null) {
+            final id = int.tryParse(item['modId'].toString());
+            if (id != null) {
+              _favorites[id] = Map<String, dynamic>.from(item);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final histRaw = _prefs?.getString(_histKey(bucket));
+    if (histRaw != null && histRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(histRaw) as List<dynamic>;
+        _history.addAll(
+          decoded
+              .whereType<Map<String, dynamic>>()
+              .map((e) => Map<String, dynamic>.from(e)),
+        );
+      } catch (_) {}
+    }
+
+    final dlRaw = _prefs?.getString(_dlKey(bucket));
+    if (dlRaw != null && dlRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(dlRaw) as List<dynamic>;
+        _downloads.addAll(
+          decoded
+              .whereType<Map<String, dynamic>>()
+              .map(DownloadedModRecord.fromJson),
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _persistActiveBucket() async {
+    await _prefs?.setString(
+      _favKey(_activeBucketKey),
+      jsonEncode(_favorites.values.toList()),
+    );
+    await _prefs?.setString(
+      _histKey(_activeBucketKey),
+      jsonEncode(_history),
+    );
+    await _prefs?.setString(
+      _dlKey(_activeBucketKey),
+      jsonEncode(_downloads.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  /// 更新 WebDAV 云同步配置
+  Future<void> updateWebDavConfig(WebDavSyncConfig next) async {
+    _webDavConfig = next;
+    await _prefs?.setString(_kWebDavConfig, jsonEncode(next.toJson()));
+    notifyListeners();
+  }
+
+  /// 记录一次 MOD 浏览历史（按当前账号分仓保存，自动去重置顶，最多保留 100 条）
   Future<void> recordModVisit(NexusMod mod, {String? zhTitle}) async {
     _history.removeWhere((item) => item['modId'] == mod.modId);
     _history.insert(0, {
@@ -117,18 +231,20 @@ class SettingsService extends ChangeNotifier {
       'categoryName': mod.categoryName,
       'visitedAt': DateTime.now().toIso8601String(),
     });
-    if (_history.length > 80) {
-      _history.removeRange(80, _history.length);
+    if (_history.length > 100) {
+      _history.removeRange(100, _history.length);
     }
-    await _prefs?.setString(_kHistory, jsonEncode(_history));
+    await _prefs?.setString(_histKey(_activeBucketKey), jsonEncode(_history));
     notifyListeners();
+    onAccountDataMutated?.call();
   }
 
-  /// 清空全部浏览历史
+  /// 清空当前账号的浏览历史
   Future<void> clearBrowsingHistory() async {
     _history.clear();
-    await _prefs?.remove(_kHistory);
+    await _prefs?.remove(_histKey(_activeBucketKey));
     notifyListeners();
+    onAccountDataMutated?.call();
   }
 
   /// 更新全局设置并写入本地
@@ -147,33 +263,57 @@ class SettingsService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 保存已登录的 Nexus Mods 账号信息，并自动同步会员/免费下载模式
+  /// 保存已登录的 Nexus Mods 账号信息，并自动切换到该账号专属的数据分仓
   Future<void> updateUserProfile(
     NexusUserProfile profile, {
     String? apiKey,
   }) async {
+    final prevBucket = _activeBucketKey;
+    final prevSnapshot = exportAccountSnapshot();
+
+    // 先落盘保护旧分仓数据
+    await _persistActiveBucket();
+
     _userProfile = profile;
     await _prefs?.setString(_kUserProfile, jsonEncode(profile.toJson()));
+
+    final nextBucket = profile.accountStorageKey;
+    if (nextBucket != prevBucket) {
+      final targetWasEmpty = !_bucketHasAnyData(nextBucket);
+      _loadBucketIntoMemory(nextBucket);
+
+      // 若是从游客态首次登录到一个全新的账号分仓，贴心把游客期间的收藏/历史/下载一并继承过来
+      if (prevBucket == 'guest' && targetWasEmpty) {
+        await mergeAccountSnapshot(prevSnapshot, notifySync: false);
+      }
+    }
+
     final nextSettings = _settings.copyWith(
       isPremiumAccount: profile.isPremium,
       nexusApiKey: apiKey ?? _settings.nexusApiKey,
     );
     await updateSettings(nextSettings);
+
+    if (profile.isSignedIn) {
+      onAccountSwitched?.call();
+    }
   }
 
-  /// 退出 Nexus Mods 账号登录
+  /// 退出 Nexus Mods 账号登录：自动封存当前账号的收藏/历史/下载数据（绝不删除），切回游客视图
   Future<void> logoutUser() async {
+    await _persistActiveBucket();
     _userProfile = const NexusUserProfile();
     await _prefs?.remove(_kUserProfile);
+    _loadBucketIntoMemory('guest');
     await updateSettings(
       _settings.copyWith(isPremiumAccount: false, nexusApiKey: ''),
     );
   }
 
-  /// 检查指定 MOD 是否已收藏
+  /// 检查指定 MOD 在当前账号下是否已收藏
   bool isFavorite(int modId) => _favorites.containsKey(modId);
 
-  /// 切换收藏状态
+  /// 切换当前账号下的收藏状态
   Future<void> toggleFavorite(NexusMod mod) async {
     if (_favorites.containsKey(mod.modId)) {
       _favorites.remove(mod.modId);
@@ -188,29 +328,74 @@ class SettingsService extends ChangeNotifier {
         'savedAt': DateTime.now().toIso8601String(),
       };
     }
-    await _prefs?.setString(_kFavorites, jsonEncode(_favorites.values.toList()));
+    await _prefs?.setString(
+      _favKey(_activeBucketKey),
+      jsonEncode(_favorites.values.toList()),
+    );
     notifyListeners();
+    onAccountDataMutated?.call();
   }
 
-  /// 添加或更新下载记录
+  /// 批量写入收藏项（供 N 网官方 Tracked Mods 同步使用）
+  Future<int> upsertFavorites(List<NexusMod> mods) async {
+    int added = 0;
+    for (final mod in mods) {
+      if (!_favorites.containsKey(mod.modId)) {
+        _favorites[mod.modId] = {
+          'modId': mod.modId,
+          'name': mod.name,
+          'summary': mod.summary,
+          'author': mod.author,
+          'pictureUrl': mod.pictureUrl,
+          'categoryName': mod.categoryName,
+          'savedAt': DateTime.now().toIso8601String(),
+        };
+        added++;
+      }
+    }
+    if (added > 0) {
+      await _prefs?.setString(
+        _favKey(_activeBucketKey),
+        jsonEncode(_favorites.values.toList()),
+      );
+      notifyListeners();
+      onAccountDataMutated?.call();
+    }
+    return added;
+  }
+
+  /// 添加或更新当前账号的下载记录
   Future<void> addDownloadRecord(DownloadedModRecord record) async {
-    _downloads.removeWhere((r) => r.localPath == record.localPath);
+    _downloads.removeWhere(
+      (r) =>
+          (record.localPath.isNotEmpty && r.localPath == record.localPath) ||
+          r.syncRecordKey == record.syncRecordKey,
+    );
     _downloads.insert(0, record);
     await _prefs?.setString(
-      _kDownloads,
+      _dlKey(_activeBucketKey),
       jsonEncode(_downloads.map((e) => e.toJson()).toList()),
     );
     notifyListeners();
+    onAccountDataMutated?.call();
   }
 
-  /// 删除单条已完成的下载记录
-  Future<void> removeDownloadRecord(String localPath) async {
-    _downloads.removeWhere((r) => r.localPath == localPath);
+  /// 删除单条已完成的下载记录（兼容本地文件与跨设备云端记录）
+  Future<void> removeDownloadRecord(
+    String localPath, {
+    String? syncRecordKey,
+  }) async {
+    _downloads.removeWhere(
+      (r) =>
+          (localPath.isNotEmpty && r.localPath == localPath) ||
+          (syncRecordKey != null && r.syncRecordKey == syncRecordKey),
+    );
     await _prefs?.setString(
-      _kDownloads,
+      _dlKey(_activeBucketKey),
       jsonEncode(_downloads.map((e) => e.toJson()).toList()),
     );
     notifyListeners();
+    onAccountDataMutated?.call();
   }
 
   /// 标记指定下载记录为已安装
@@ -220,6 +405,7 @@ class SettingsService extends ChangeNotifier {
       final old = _downloads[idx];
       _downloads[idx] = DownloadedModRecord(
         modId: old.modId,
+        fileId: old.fileId,
         modName: old.modName,
         fileName: old.fileName,
         localPath: old.localPath,
@@ -227,10 +413,150 @@ class SettingsService extends ChangeNotifier {
         installed: true,
       );
       await _prefs?.setString(
-        _kDownloads,
+        _dlKey(_activeBucketKey),
         jsonEncode(_downloads.map((e) => e.toJson()).toList()),
       );
       notifyListeners();
+      onAccountDataMutated?.call();
     }
+  }
+
+  /// 导出当前账号的完整数据快照（用于 WebDAV 云同步与本地 .json 备份文件）
+  Map<String, dynamic> exportAccountSnapshot() {
+    return {
+      'schemaVersion': 1,
+      'app': 'StardewNW',
+      'accountKey': _activeBucketKey,
+      'username': _userProfile.displayAccountLabel,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
+      'favorites': _favorites.values.toList(),
+      'history': _history,
+      'downloads': _downloads.map((e) => e.toJson()).toList(),
+    };
+  }
+
+  /// 智能双向合并远端/备份快照到当前账号分仓（取并集去重，保留本机有效文件路径，绝不丢失数据）
+  Future<AccountMergeStats> mergeAccountSnapshot(
+    Map<String, dynamic> snapshot, {
+    bool notifySync = true,
+  }) async {
+    int addedFav = 0;
+    int addedHist = 0;
+    int addedDl = 0;
+
+    // 1. 合并收藏清单（按 modId 去重取并集，较新的 savedAt 优胜）
+    final remoteFavs = snapshot['favorites'] as List<dynamic>? ?? const [];
+    for (final raw in remoteFavs) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      final id = int.tryParse(item['modId']?.toString() ?? '');
+      if (id == null || id <= 0) continue;
+      if (!_favorites.containsKey(id)) {
+        _favorites[id] = item;
+        addedFav++;
+      } else {
+        final localTs = DateTime.tryParse(
+          _favorites[id]?['savedAt']?.toString() ?? '',
+        );
+        final remoteTs = DateTime.tryParse(item['savedAt']?.toString() ?? '');
+        if (remoteTs != null &&
+            (localTs == null || remoteTs.isAfter(localTs))) {
+          _favorites[id] = item;
+        }
+      }
+    }
+
+    // 2. 合并浏览历史（按 modId 去重，保留最近一次访问时间，按时间倒序保留前 100 条）
+    final histById = <int, Map<String, dynamic>>{};
+    for (final h in _history) {
+      final id = int.tryParse(h['modId']?.toString() ?? '');
+      if (id != null && id > 0) histById[id] = h;
+    }
+    final remoteHist = snapshot['history'] as List<dynamic>? ?? const [];
+    for (final raw in remoteHist) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      final id = int.tryParse(item['modId']?.toString() ?? '');
+      if (id == null || id <= 0) continue;
+      if (!histById.containsKey(id)) {
+        histById[id] = item;
+        addedHist++;
+      } else {
+        final localTs = DateTime.tryParse(
+          histById[id]?['visitedAt']?.toString() ?? '',
+        );
+        final remoteTs = DateTime.tryParse(item['visitedAt']?.toString() ?? '');
+        if (remoteTs != null &&
+            (localTs == null || remoteTs.isAfter(localTs))) {
+          histById[id] = item;
+        }
+      }
+    }
+    final mergedHistory = histById.values.toList()
+      ..sort((a, b) {
+        final ta = DateTime.tryParse(a['visitedAt']?.toString() ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final tb = DateTime.tryParse(b['visitedAt']?.toString() ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        return tb.compareTo(ta);
+      });
+    _history
+      ..clear()
+      ..addAll(mergedHistory.take(100));
+
+    // 3. 合并下载记录清单（按 modId + fileName 去重；优先保留本机真实存在的压缩包路径）
+    final dlByKey = <String, DownloadedModRecord>{};
+    for (final d in _downloads) {
+      dlByKey[d.syncRecordKey] = d;
+    }
+    final remoteDls = snapshot['downloads'] as List<dynamic>? ?? const [];
+    for (final raw in remoteDls) {
+      if (raw is! Map) continue;
+      final rec = DownloadedModRecord.fromJson(Map<String, dynamic>.from(raw));
+      if (rec.modId <= 0) continue;
+      final existing = dlByKey[rec.syncRecordKey];
+      if (existing == null) {
+        // 跨设备同步过来的记录：若路径在本机不存在，将 localPath 置空以清晰展示“云端同步记录”
+        final existsHere =
+            rec.localPath.isNotEmpty && File(rec.localPath).existsSync();
+        dlByKey[rec.syncRecordKey] = DownloadedModRecord(
+          modId: rec.modId,
+          fileId: rec.fileId,
+          modName: rec.modName,
+          fileName: rec.fileName,
+          localPath: existsHere ? rec.localPath : '',
+          downloadedAt: rec.downloadedAt,
+          installed: existsHere ? rec.installed : false,
+        );
+        addedDl++;
+      } else if (rec.downloadedAt.isAfter(existing.downloadedAt)) {
+        // 保留本机有效路径，仅更新较新时间戳或缺失的 fileId
+        dlByKey[rec.syncRecordKey] = DownloadedModRecord(
+          modId: existing.modId,
+          fileId: existing.fileId > 0 ? existing.fileId : rec.fileId,
+          modName: existing.modName.isNotEmpty ? existing.modName : rec.modName,
+          fileName: existing.fileName,
+          localPath: existing.localPath,
+          downloadedAt: rec.downloadedAt,
+          installed: existing.installed,
+        );
+      }
+    }
+    final mergedDls = dlByKey.values.toList()
+      ..sort((a, b) => b.downloadedAt.compareTo(a.downloadedAt));
+    _downloads
+      ..clear()
+      ..addAll(mergedDls);
+
+    await _persistActiveBucket();
+    notifyListeners();
+    if (notifySync) {
+      onAccountDataMutated?.call();
+    }
+    return AccountMergeStats(
+      addedFavorites: addedFav,
+      addedHistory: addedHist,
+      addedDownloads: addedDl,
+    );
   }
 }

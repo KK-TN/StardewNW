@@ -1,7 +1,7 @@
 name: stardew_nw
 description: "星露谷NW - 面向中文玩家的《星露谷物语》Nexus Mods 浏览、翻译、兼容检测与双端安装客户端"
 publish_to: 'none'
-version: 1.6.0+13
+version: 1.7.0+14
 
 environment:
   sdk: ^3.14.0

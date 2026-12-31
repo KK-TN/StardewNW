@@ -173,6 +173,7 @@ class DownloadManagerService extends ChangeNotifier {
       await settings.addDownloadRecord(
         DownloadedModRecord(
           modId: task.modId,
+          fileId: task.fileId,
           modName: task.modName,
           fileName: task.fileName,
           localPath: savePath,
@@ -211,14 +212,19 @@ class DownloadManagerService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 删除本地已下载的压缩包文件及记录
+  /// 删除本地已下载的压缩包文件及记录（兼容仅存清单的跨设备同步记录）
   Future<void> deleteCompletedRecord(DownloadedModRecord rec) async {
-    try {
-      final f = File(rec.localPath);
-      if (await f.exists()) {
-        await f.delete();
-      }
-    } catch (_) {}
-    await settings.removeDownloadRecord(rec.localPath);
+    if (rec.localPath.isNotEmpty) {
+      try {
+        final f = File(rec.localPath);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      } catch (_) {}
+    }
+    await settings.removeDownloadRecord(
+      rec.localPath,
+      syncRecordKey: rec.syncRecordKey,
+    );
   }
 }

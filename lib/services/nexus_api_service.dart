@@ -263,6 +263,39 @@ class NexusApiService {
     }
   }
 
+  /// 拉取当前 N 网账号云端「Tracked Mods（关注收藏）」中的全部星露谷 MOD 编号（需已绑定 API Key）
+  Future<List<int>> fetchTrackedStardewModIds() async {
+    final apiKey = _currentSettings.nexusApiKey.trim();
+    if (apiKey.isEmpty) {
+      throw const NexusApiException('请先在「我的 → 登录 N 网」中绑定个人 API Key 后再同步 N 网云端关注。');
+    }
+    try {
+      final resp = await _dio.get(
+        'https://api.nexusmods.com/v1/user/tracked_mods.json',
+        options: Options(
+          headers: {'apikey': apiKey},
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+      final list = resp.data as List<dynamic>? ?? const [];
+      final ids = <int>[];
+      for (final item in list) {
+        if (item is! Map) continue;
+        if (item['domain_name']?.toString().toLowerCase() != stardewDomain) {
+          continue;
+        }
+        final id = int.tryParse(item['mod_id']?.toString() ?? '');
+        if (id != null && id > 0) ids.add(id);
+      }
+      return ids;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const NexusApiException('API Key 无效或已过期，请重新验证登录。');
+      }
+      throw NexusApiException(_formatNetworkError(e));
+    }
+  }
+
   /// 免费账号已登录 Cookie 后台静默获取单文件下载直链（无需弹网页、无需滑屏点按钮）
   /// 若未登录或遇到 Cloudflare 真人验证则返回 null，交由调用方回退到网页确认。
   Future<String?> fetchFreeDirectDownloadUrl({

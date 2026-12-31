@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
+import '../../services/account_sync_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
@@ -23,6 +24,7 @@ class HomePage extends StatefulWidget {
     required this.translationService,
     required this.installerService,
     required this.downloadManager,
+    required this.accountSyncService,
   });
 
   final SettingsService settingsService;
@@ -31,6 +33,7 @@ class HomePage extends StatefulWidget {
   final TranslationService translationService;
   final ModInstallerService installerService;
   final DownloadManagerService downloadManager;
+  final AccountSyncService accountSyncService;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -242,6 +245,7 @@ class _HomePageState extends State<HomePage> {
           translationService: widget.translationService,
           installerService: widget.installerService,
           downloadManager: widget.downloadManager,
+          accountSyncService: widget.accountSyncService,
         ),
       ],
     );

@@ -14,11 +14,13 @@ class DownloadManagerPage extends StatelessWidget {
     required this.downloadManager,
     required this.settingsService,
     required this.installerService,
+    this.onOpenModDetail,
   });
 
   final DownloadManagerService downloadManager;
   final SettingsService settingsService;
   final ModInstallerService installerService;
+  final void Function(int modId)? onOpenModDetail;
 
   @override
   Widget build(BuildContext context) {
@@ -199,6 +201,8 @@ class DownloadManagerPage extends StatelessWidget {
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, idx) {
         final rec = completed[idx];
+        final hasLocalZip =
+            rec.localPath.isNotEmpty && File(rec.localPath).existsSync();
         return Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -216,7 +220,26 @@ class DownloadManagerPage extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (rec.installed)
+                    if (!hasLocalZip)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.blue.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Text(
+                          '云端记录',
+                          style: TextStyle(
+                            color: Colors.blue,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    else if (rec.installed)
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
@@ -247,7 +270,16 @@ class DownloadManagerPage extends StatelessWidget {
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    if (Platform.isAndroid)
+                    if (!hasLocalZip)
+                      FilledButton.tonalIcon(
+                        onPressed: onOpenModDetail != null && rec.modId > 0
+                            ? () => onOpenModDetail!(rec.modId)
+                            : null,
+                        icon: const Icon(Icons.cloud_download_outlined,
+                            size: 16),
+                        label: const Text('前往原 MOD 重新下载'),
+                      )
+                    else if (Platform.isAndroid)
                       FilledButton.icon(
                         onPressed: () async {
                           final messenger = ScaffoldMessenger.of(context);
@@ -338,7 +370,7 @@ class DownloadManagerPage extends StatelessWidget {
                       onPressed: () =>
                           downloadManager.deleteCompletedRecord(rec),
                       icon: const Icon(Icons.delete_outline, size: 16),
-                      label: const Text('删除压缩包'),
+                      label: Text(hasLocalZip ? '删除压缩包' : '移除记录'),
                     ),
                   ],
                 ),

@@ -3,22 +3,25 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../models/mod_models.dart';
+import '../../services/account_sync_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
 import '../../services/translation_service.dart';
+import 'account_sync_page.dart';
 import 'app_settings_page.dart';
 import 'download_manager_page.dart';
 import 'favorites_page.dart';
 import 'feedback_page.dart';
 import 'history_page.dart';
+import 'mod_detail_page.dart';
 import 'nexus_webview_page.dart';
 import 'sponsor_page.dart';
 import 'windows_nexus_webview_page.dart';
 
-/// 极简清爽版「我的」页面：只保留账号登录卡片、收藏清单、下载管理、浏览历史与「设置」入口
+/// 极简清爽版「我的」页面：账号分仓卡片、收藏/下载/历史/云同步、设置、支持作者与反馈
 class ProfilePage extends StatefulWidget {
   const ProfilePage({
     super.key,
@@ -28,6 +31,7 @@ class ProfilePage extends StatefulWidget {
     required this.translationService,
     required this.installerService,
     required this.downloadManager,
+    required this.accountSyncService,
   });
 
   final SettingsService settingsService;
@@ -36,6 +40,7 @@ class ProfilePage extends StatefulWidget {
   final TranslationService translationService;
   final ModInstallerService installerService;
   final DownloadManagerService downloadManager;
+  final AccountSyncService accountSyncService;
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();
@@ -64,6 +69,32 @@ class _ProfilePageState extends State<ProfilePage> {
           downloadManager: widget.downloadManager,
           settingsService: widget.settingsService,
           installerService: widget.installerService,
+          onOpenModDetail: (modId) {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => ModDetailPage(
+                  modId: modId,
+                  settingsService: widget.settingsService,
+                  apiService: widget.apiService,
+                  compatService: widget.compatService,
+                  translationService: widget.translationService,
+                  installerService: widget.installerService,
+                  downloadManager: widget.downloadManager,
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  void _openAccountSyncPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AccountSyncPage(
+          settingsService: widget.settingsService,
+          syncService: widget.accountSyncService,
         ),
       ),
     );
@@ -322,13 +353,17 @@ class _ProfilePageState extends State<ProfilePage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable:
-          Listenable.merge([widget.settingsService, widget.downloadManager]),
+      listenable: Listenable.merge([
+        widget.settingsService,
+        widget.downloadManager,
+        widget.accountSyncService,
+      ]),
       builder: (context, _) {
         final user = widget.settingsService.userProfile;
         final isSignedIn = user.isLoggedIn || user.isWebLoggedIn;
         final activeCount = widget.downloadManager.downloadingCount;
         final completedCount = widget.settingsService.downloads.length;
+        final webDav = widget.settingsService.webDavConfig;
         final theme = Theme.of(context);
 
         return Scaffold(
@@ -420,9 +455,18 @@ class _ProfilePageState extends State<ProfilePage> {
                                 if (v == 'switch') {
                                   await _showLoginSheet();
                                 } else if (v == 'logout') {
+                                  final prevName = user.displayAccountLabel;
                                   await widget.settingsService.logoutUser();
                                   widget.apiService.applySettings(
                                     widget.settingsService.settings,
+                                  );
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '已退出「$prevName」，该账号的收藏、历史与下载记录已安全封存，重新登录即可恢复。',
+                                      ),
+                                    ),
                                   );
                                 }
                               },
@@ -537,6 +581,39 @@ class _ProfilePageState extends State<ProfilePage> {
                           ),
                           trailing: const Icon(Icons.chevron_right_rounded),
                           onTap: _openHistoryPage,
+                        ),
+                        const Divider(height: 1, indent: 14, endIndent: 14),
+                        ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          leading: CircleAvatar(
+                            radius: 17,
+                            backgroundColor:
+                                Colors.blue.withValues(alpha: 0.14),
+                            child: Icon(
+                              widget.accountSyncService.isSyncing
+                                  ? Icons.sync_rounded
+                                  : Icons.cloud_sync_outlined,
+                              size: 18,
+                              color: Colors.blue.shade700,
+                            ),
+                          ),
+                          title: const Text(
+                            '账号数据与云同步',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            webDav.isConfigured
+                                ? (webDav.autoSync
+                                    ? '已绑定坚果云/WebDAV 自动双向同步 · 按账号独立保存'
+                                    : '已配置 WebDAV · 点击手动双向同步或导出备份')
+                                : '当前按账号独立封存 · 支持坚果云同步与备份迁移',
+                          ),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: _openAccountSyncPage,
                         ),
                       ],
                     ),

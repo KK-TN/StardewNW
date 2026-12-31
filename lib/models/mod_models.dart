@@ -561,6 +561,28 @@ class NexusUserProfile {
   final String avatarUrl;
   final bool isPremium;
 
+  bool get isSignedIn => isLoggedIn || isWebLoggedIn;
+
+  /// 用于本地分仓与云端同步的账号唯一存储标识（确保多账号严格隔离、不串数据）
+  String get accountStorageKey {
+    if (!isSignedIn) return 'guest';
+    if (userId > 0) return 'uid_$userId';
+    final raw = username.trim().toLowerCase();
+    if (raw.isEmpty || raw == 'n网已登录用户') {
+      return 'nexus_web_default';
+    }
+    final safe = raw.replaceAll(RegExp(r'[^a-z0-9_\u4e00-\u9fa5]'), '_');
+    return safe.isNotEmpty ? 'u_$safe' : 'nexus_web_default';
+  }
+
+  /// 面向界面的友好账号归属展示名
+  String get displayAccountLabel {
+    if (!isSignedIn) return '游客模式（未登录）';
+    if (username.trim().isNotEmpty) return username.trim();
+    if (userId > 0) return 'N网账号 #$userId';
+    return 'N网已登录账号';
+  }
+
   String get membershipLabel {
     if (!isLoggedIn && !isWebLoggedIn) return '未登录';
     return isPremium ? 'Nexus Premium 会员' : '免费账号';
@@ -587,7 +609,70 @@ class NexusUserProfile {
   }
 }
 
-/// 下载与安装记录项
+/// WebDAV 云同步配置模型（默认适配国内免费的坚果云 WebDAV，亦兼容 Alist / Nextcloud）
+class WebDavSyncConfig {
+  const WebDavSyncConfig({
+    this.serverUrl = 'https://dav.jianguoyun.com/dav/',
+    this.username = '',
+    this.password = '',
+    this.remoteDir = 'StardewNW',
+    this.autoSync = false,
+    this.lastSyncedAt,
+  });
+
+  final String serverUrl;
+  final String username;
+  final String password;
+  final String remoteDir;
+  final bool autoSync;
+  final DateTime? lastSyncedAt;
+
+  bool get isConfigured =>
+      serverUrl.trim().isNotEmpty &&
+      username.trim().isNotEmpty &&
+      password.trim().isNotEmpty;
+
+  WebDavSyncConfig copyWith({
+    String? serverUrl,
+    String? username,
+    String? password,
+    String? remoteDir,
+    bool? autoSync,
+    DateTime? lastSyncedAt,
+  }) {
+    return WebDavSyncConfig(
+      serverUrl: serverUrl ?? this.serverUrl,
+      username: username ?? this.username,
+      password: password ?? this.password,
+      remoteDir: remoteDir ?? this.remoteDir,
+      autoSync: autoSync ?? this.autoSync,
+      lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'serverUrl': serverUrl,
+        'username': username,
+        'password': password,
+        'remoteDir': remoteDir,
+        'autoSync': autoSync,
+        'lastSyncedAt': lastSyncedAt?.toIso8601String(),
+      };
+
+  factory WebDavSyncConfig.fromJson(Map<String, dynamic> json) {
+    return WebDavSyncConfig(
+      serverUrl: (json['serverUrl'] ?? 'https://dav.jianguoyun.com/dav/')
+          .toString(),
+      username: (json['username'] ?? '').toString(),
+      password: (json['password'] ?? '').toString(),
+      remoteDir: (json['remoteDir'] ?? 'StardewNW').toString(),
+      autoSync: json['autoSync'] == true,
+      lastSyncedAt: DateTime.tryParse(json['lastSyncedAt']?.toString() ?? ''),
+    );
+  }
+}
+
+/// 下载与安装记录项（支持跨设备跟随账号云同步）
 class DownloadedModRecord {
   const DownloadedModRecord({
     required this.modId,
@@ -596,17 +681,23 @@ class DownloadedModRecord {
     required this.localPath,
     required this.downloadedAt,
     required this.installed,
+    this.fileId = 0,
   });
 
   final int modId;
+  final int fileId;
   final String modName;
   final String fileName;
   final String localPath;
   final DateTime downloadedAt;
   final bool installed;
 
+  /// 跨设备同步用的记录去重键
+  String get syncRecordKey => '${modId}_${fileName.trim().toLowerCase()}';
+
   Map<String, dynamic> toJson() => {
         'modId': modId,
+        'fileId': fileId,
         'modName': modName,
         'fileName': fileName,
         'localPath': localPath,
@@ -617,6 +708,7 @@ class DownloadedModRecord {
   factory DownloadedModRecord.fromJson(Map<String, dynamic> json) {
     return DownloadedModRecord(
       modId: int.tryParse(json['modId']?.toString() ?? '') ?? 0,
+      fileId: int.tryParse(json['fileId']?.toString() ?? '') ?? 0,
       modName: (json['modName'] ?? '').toString(),
       fileName: (json['fileName'] ?? '').toString(),
       localPath: (json['localPath'] ?? '').toString(),
