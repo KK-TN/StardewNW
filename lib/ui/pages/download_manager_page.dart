@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/download_manager_service.dart';
+import '../../services/installed_mod_matcher.dart';
+import '../../services/mod_conflict_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/settings_service.dart';
 
@@ -163,6 +165,69 @@ class DownloadManagerPage extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// 装入游戏前自动检索本地已装 MOD 冲突（防止同时装入互斥模组）
+  Future<bool> _confirmInstallIfConflict(
+    BuildContext context,
+    DownloadedModRecord rec,
+  ) async {
+    final scan = await InstalledModMatcher.scanLocalMods(settingsService);
+    final activeHits = ModConflictService.detectQuickConflictsForRecord(
+      modId: rec.modId,
+      modName: rec.modName,
+      localScan: scan,
+      installedDownloads: settingsService.downloads,
+    ).where((c) => !c.isCurrentlyDisabled).toList();
+    if (activeHits.isEmpty || !context.mounted) return true;
+
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '装入前冲突提醒（${activeHits.length} 项）',
+                style: const TextStyle(fontSize: 16),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('即将装入的「${rec.modName}」与以下本地已启用模组存在冲突：'),
+              const SizedBox(height: 8),
+              ...activeHits.map(
+                (h) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '• [${h.severity.label}] ${h.conflictingModName}（${h.sourceLabel}）：${h.reason}',
+                    style: const TextStyle(fontSize: 12.5, height: 1.4),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('暂不装入'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('仍要装入'),
+          ),
+        ],
+      ),
+    );
+    return proceed == true;
   }
 
   Widget _buildCompletedList(
@@ -334,6 +399,9 @@ class DownloadManagerPage extends StatelessWidget {
                     else if (Platform.isAndroid)
                       FilledButton.icon(
                         onPressed: () async {
+                          final okToInstall =
+                              await _confirmInstallIfConflict(context, rec);
+                          if (!okToInstall || !context.mounted) return;
                           final messenger = ScaffoldMessenger.of(context);
                           final shizuku =
                               await AndroidStorageService.getShizukuStatus();
@@ -400,6 +468,9 @@ class DownloadManagerPage extends StatelessWidget {
                     else
                       FilledButton.icon(
                         onPressed: () async {
+                          final okToInstall =
+                              await _confirmInstallIfConflict(context, rec);
+                          if (!okToInstall || !context.mounted) return;
                           final messenger = ScaffoldMessenger.of(context);
                           try {
                             final msg =

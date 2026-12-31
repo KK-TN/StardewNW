@@ -5,6 +5,7 @@ import 'package:stardew_nw/models/mod_models.dart';
 import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
+import 'package:stardew_nw/services/mod_conflict_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
@@ -508,6 +509,162 @@ Fixed a crash in 1.6.
         'NPC Map Locations',
       );
       expect(kw3.first, 'Locations');
+    });
+  });
+
+  group('ModConflictService MOD 冲突智能检测测试', () {
+    const scan = LocalInstalledScanResult(
+      mods: [
+        InstalledModSnapshot(
+          folderName: "DaisyNiko's Earthy Recolour",
+          name: "DaisyNiko's Earthy Recolour",
+          version: '1.4.2',
+          nexusId: 5255,
+          enabled: true,
+        ),
+        InstalledModSnapshot(
+          folderName: 'FreeLove',
+          name: 'Free Love',
+          version: '1.2.0',
+          nexusId: 10021,
+          enabled: true,
+        ),
+        InstalledModSnapshot(
+          folderName: 'CustomBackpackFramework',
+          name: 'The Return Of Custom Backpack Framework',
+          version: '1.0.0',
+          nexusId: 21590,
+          enabled: true,
+        ),
+        InstalledModSnapshot(
+          folderName: '.BiggerBackpack',
+          name: 'Bigger Backpack',
+          version: '7.0.0',
+          nexusId: 1845,
+          enabled: false,
+        ),
+        InstalledModSnapshot(
+          folderName: 'CombineMachines',
+          name: 'Combine Machines',
+          version: '1.0.0',
+          nexusId: 10200,
+          enabled: true,
+        ),
+        InstalledModSnapshot(
+          folderName: 'BetterRanching',
+          name: 'Better Ranching',
+          version: '1.9.0',
+          nexusId: 859,
+          enabled: true,
+        ),
+      ],
+      smapiDetected: true,
+      scannedDirectory: true,
+    );
+
+    test('能准确检出经典互斥组、作者原文点名冲突、同名续作冲突，且不误报否定句与必装前置', () {
+      // 1. 经典互斥家族（全图调色覆盖冲突）：Vibrant Pastoral Recolor vs 本地已装 Earthy Recolour
+      const vpr = NexusMod(
+        modId: 6367,
+        name: 'Vibrant Pastoral Recolor',
+        summary: 'A recolor mod',
+        description: 'No known incompatibilities with Better Ranching.',
+        author: 'grapeponta',
+        version: '1.0.0',
+        pictureUrl: '',
+        categoryName: 'Visuals and Graphics',
+        endorsements: 1000,
+        downloads: 5000,
+        updatedAt: null,
+        createdAt: null,
+      );
+      final vprHits = ModConflictService.detectConflicts(
+        targetMod: vpr,
+        localScan: scan,
+      );
+      expect(vprHits.length, 1);
+      expect(vprHits.first.conflictingNexusId, 5255);
+      expect(vprHits.first.severity, ModConflictSeverity.medium);
+      // 否定句 "No known incompatibilities with Better Ranching." 绝不应误报 Better Ranching
+
+      // 2. 多配偶底层严重冲突：PolyamorySweet vs 本地已装 Free Love
+      const poly = NexusMod(
+        modId: 20599,
+        name: 'PolyamorySweet',
+        summary: 'Multi spouse',
+        description: 'Incompatible with [url=https://www.nexusmods.com/stardewvalley/mods/10021]Free Love[/url].',
+        author: 'ApryllForever',
+        version: '1.0.0',
+        pictureUrl: '',
+        categoryName: 'Gameplay Mechanics',
+        endorsements: 800,
+        downloads: 4000,
+        updatedAt: null,
+        createdAt: null,
+      );
+      final polyHits = ModConflictService.detectConflicts(
+        targetMod: poly,
+        localScan: scan,
+      );
+      expect(polyHits.length, 1);
+      expect(polyHits.first.conflictingNexusId, 10021);
+      expect(polyHits.first.severity, ModConflictSeverity.high);
+      expect(polyHits.first.sourceLabel, '作者原文声明');
+
+      // 3. 必装前置豁免 + 已禁用冲突标注：More Backpack Upgrades 需要 21590（绝不误报），与已禁用的 1845 标为已禁用
+      const moreBackpack = NexusMod(
+        modId: 21591,
+        name: 'The Return Of More Backpack Upgrades',
+        summary: 'More bags',
+        description: '',
+        author: 'author',
+        version: '1.0.0',
+        pictureUrl: '',
+        categoryName: 'Gameplay Mechanics',
+        endorsements: 500,
+        downloads: 2000,
+        updatedAt: null,
+        createdAt: null,
+        requirements: [
+          ModRequirement(
+            modId: 21590,
+            modName: 'The Return Of Custom Backpack Framework',
+            notes: '1.0.0',
+            url: '',
+            externalRequirement: false,
+          ),
+        ],
+      );
+      final bagHits = ModConflictService.detectConflicts(
+        targetMod: moreBackpack,
+        localScan: scan,
+      );
+      expect(bagHits.any((h) => h.conflictingNexusId == 21590), isFalse);
+      final disabledBagHit =
+          bagHits.firstWhere((h) => h.conflictingNexusId == 1845);
+      expect(disabledBagHit.isCurrentlyDisabled, isTrue);
+
+      // 4. 同名原版 vs 续作分支重复检测：Combine Machines Continued vs 本地已装 Combine Machines
+      const combineContinued = NexusMod(
+        modId: 25001,
+        name: 'Combine Machines Continued',
+        summary: 'Continued for 1.6',
+        description: 'Does not work with Better Ranching in multiplayer.',
+        author: 'dev',
+        version: '1.5.0',
+        pictureUrl: '',
+        categoryName: 'Gameplay Mechanics',
+        endorsements: 300,
+        downloads: 1200,
+        updatedAt: null,
+        createdAt: null,
+      );
+      final combineHits = ModConflictService.detectConflicts(
+        targetMod: combineContinued,
+        localScan: scan,
+      );
+      expect(combineHits.any((h) => h.conflictingNexusId == 10200), isTrue);
+      expect(combineHits.any((h) => h.conflictingNexusId == 859), isTrue);
     });
   });
 }

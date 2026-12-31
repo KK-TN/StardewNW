@@ -5,7 +5,7 @@ import '../models/mod_models.dart';
 import 'android_storage_service.dart';
 import 'settings_service.dart';
 
-/// 本地已安装模组的精简快照（用于前置依赖精准比对）
+/// 本地已安装模组的精简快照（用于前置依赖与冲突精准比对）
 class InstalledModSnapshot {
   const InstalledModSnapshot({
     required this.folderName,
@@ -13,6 +13,7 @@ class InstalledModSnapshot {
     required this.version,
     required this.nexusId,
     required this.enabled,
+    this.uniqueId = '',
   });
 
   final String folderName;
@@ -20,6 +21,7 @@ class InstalledModSnapshot {
   final String version;
   final int nexusId;
   final bool enabled;
+  final String uniqueId;
 }
 
 /// 前置依赖的本地安装状态
@@ -90,6 +92,7 @@ class InstalledModMatcher {
                   version: (m['version'] ?? '').toString(),
                   nexusId: int.tryParse(m['nexusId']?.toString() ?? '') ?? 0,
                   enabled: m['enabled'] == true,
+                  uniqueId: (m['uniqueId'] ?? '').toString(),
                 ),
               )
               .toList();
@@ -150,6 +153,7 @@ class InstalledModMatcher {
             version: manifest?['Version']?.toString() ?? '',
             nexusId: _extractNexusId(manifest),
             enabled: enabled,
+            uniqueId: manifest?['UniqueID']?.toString() ?? '',
           ),
         );
       }

@@ -463,6 +463,8 @@ class _ProfilePageState extends State<ProfilePage> {
                                   await _showLoginSheet();
                                 } else if (v == 'logout') {
                                   final prevName = user.displayAccountLabel;
+                                  NexusWebViewPage.resetSilentSession();
+                                  WindowsNexusWebViewPage.resetSilentSession();
                                   await widget.settingsService.logoutUser();
                                   widget.apiService.applySettings(
                                     widget.settingsService.settings,

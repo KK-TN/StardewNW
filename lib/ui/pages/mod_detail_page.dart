@@ -8,6 +8,7 @@ import '../../models/mod_models.dart';
 import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
+import '../../services/mod_conflict_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
@@ -410,10 +411,190 @@ class _ModDetailPageState extends State<ModDetailPage> {
     });
   }
 
+  /// 检测当前 MOD 与本地已安装模组之间的全部冲突
+  List<ModConflictHit> _detectCurrentModConflicts(
+    NexusMod mod,
+    SmapiCompatibility compat,
+  ) {
+    return ModConflictService.detectConflicts(
+      targetMod: mod,
+      localScan: _localScan,
+      installedDownloads: widget.settingsService.downloads,
+      compat: compat,
+    );
+  }
+
+  /// 弹出「检测到与已安装 MOD 冲突」强力把关弹窗，返回用户是否确认继续下载
+  Future<bool> _confirmDownloadWithConflicts(
+    List<ModConflictHit> activeConflicts,
+  ) async {
+    final hasHigh = activeConflicts
+        .any((c) => c.severity == ModConflictSeverity.high);
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                hasHigh
+                    ? Icons.error_outline_rounded
+                    : Icons.warning_amber_rounded,
+                color: hasHigh ? const Color(0xFFC62828) : const Color(0xFFD97706),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '检测到 ${activeConflicts.length} 项 MOD 冲突',
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 360, maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '当前要下载的 MOD 与你本地已安装的以下模组存在冲突：',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  ...activeConflicts.map((hit) {
+                    final isHigh = hit.severity == ModConflictSeverity.high;
+                    final accent = isHigh
+                        ? const Color(0xFFC62828)
+                        : const Color(0xFFD97706);
+                    return Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: accent.withValues(alpha: 0.30),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: accent,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  hit.severity.label,
+                                  style: const TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                hit.conflictingModName,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              if (hit.conflictingVersion != null)
+                                Text(
+                                  'v${hit.conflictingVersion}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: theme.colorScheme.outline,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${hit.sourceLabel}：${hit.reason}',
+                            style: const TextStyle(fontSize: 12, height: 1.4),
+                          ),
+                          if (hit.rawEvidence != null &&
+                              hit.rawEvidence!.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              '依据：${hit.rawEvidence}',
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                height: 1.35,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 4),
+                  Text(
+                    '建议先在「本地模组」中禁用或卸载上述冲突模组，避免游戏启动红字报错或贴图覆盖错乱。',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: theme.colorScheme.outline,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消下载'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('已知晓，仍要下载'),
+            ),
+          ],
+        );
+      },
+    );
+    return proceed == true;
+  }
+
   Future<void> _handleDownload(ModFile file) async {
     final mod = _mod;
     if (mod == null) return;
     final compat = widget.compatService.lookupForMod(mod);
+
+    // 0. 下载前自动检索本地已安装 MOD 冲突：若有活跃冲突则明确提醒并让用户确认
+    if (!_localScan.scannedDirectory && !_refreshingLocalScan) {
+      await _refreshLocalInstalledScan(showFeedback: false);
+      if (!mounted) return;
+    }
+    final activeConflicts = _detectCurrentModConflicts(mod, compat)
+        .where((c) => !c.isCurrentlyDisabled)
+        .toList();
+    if (activeConflicts.isNotEmpty) {
+      final proceed = await _confirmDownloadWithConflicts(activeConflicts);
+      if (!proceed || !mounted) return;
+    }
 
     // 手机端下载「仅限 PC 端」模组前给出贴心防踩坑提醒
     if (Platform.isAndroid &&
@@ -519,12 +700,14 @@ class _ModDetailPageState extends State<ModDetailPage> {
         return;
       }
 
-      // 仅当未登录或 N 网强制要求真人验证时才弹出小窗，并标明原因
+      // 仅当未登录、遇真人验证或超时等异常时才弹出小窗，并标明真实原因
       if (!mounted) return;
       final reasonTip = switch (silentRes.failureReason) {
         'cf_challenge' => '请完成真人验证',
         'not_logged_in' => '请先登录 N 网',
-        _ => '安全验证与下载',
+        'timeout' => '网络较慢，手动确认下载',
+        'http_429' => '请求过快，请手动确认',
+        _ => 'N网手动确认下载',
       };
       final res = await showModalBottomSheet<NexusWebViewResult>(
         context: context,
@@ -541,6 +724,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             mode: NexusWebViewMode.downloadIntercept,
             initialUrl: mod.fileDownloadPageUrl(file.fileId),
             title: '$reasonTip · ${_zhFileNames[file.fileId] ?? file.name}',
+            fileId: file.fileId,
           ),
         ),
       );
@@ -609,7 +793,9 @@ class _ModDetailPageState extends State<ModDetailPage> {
       final reasonTip = switch (silentRes.failureReason) {
         'cf_challenge' => '请完成真人验证',
         'not_logged_in' => '请先登录 N 网',
-        _ => '安全验证与下载',
+        'timeout' => '网络较慢，手动确认下载',
+        'http_429' => '请求过快，请手动确认',
+        _ => 'N网手动确认下载',
       };
       final res = await Navigator.of(context).push<NexusWebViewResult>(
         MaterialPageRoute(
@@ -1940,6 +2126,131 @@ class _ModDetailPageState extends State<ModDetailPage> {
     }
 
     final selfBanner = buildSelfInstallBanner();
+    final detectedConflicts = _detectCurrentModConflicts(mod, compat);
+    final activeConflicts =
+        detectedConflicts.where((c) => !c.isCurrentlyDisabled).toList();
+
+    Widget? buildConflictBanner() {
+      if (detectedConflicts.isEmpty) return null;
+      final hasHigh = activeConflicts
+          .any((c) => c.severity == ModConflictSeverity.high);
+      final hasActive = activeConflicts.isNotEmpty;
+      final Color accent = !hasActive
+          ? theme.colorScheme.outline
+          : (hasHigh ? const Color(0xFFC62828) : const Color(0xFFD97706));
+
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(9),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: 0.09),
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: accent.withValues(alpha: 0.32)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    hasActive
+                        ? (hasHigh
+                            ? Icons.error_outline_rounded
+                            : Icons.warning_amber_rounded)
+                        : Icons.info_outline_rounded,
+                    size: 15,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      hasActive
+                          ? '检测到与本地已装 MOD 存在 ${activeConflicts.length} 项冲突'
+                          : '检测到 ${detectedConflicts.length} 项潜在冲突（对应模组已禁用，暂不影响）',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              ...detectedConflicts.map((hit) {
+                final itemAccent = hit.isCurrentlyDisabled
+                    ? theme.colorScheme.outline
+                    : (hit.severity == ModConflictSeverity.high
+                        ? const Color(0xFFC62828)
+                        : const Color(0xFFD97706));
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 3,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: itemAccent.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              hit.isCurrentlyDisabled
+                                  ? '已禁用'
+                                  : hit.severity.label,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: itemAccent,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            hit.conflictingModName,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            '· ${hit.sourceLabel}',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        hit.reason,
+                        style: TextStyle(
+                          fontSize: 11.2,
+                          height: 1.35,
+                          color: theme.colorScheme.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final conflictBanner = buildConflictBanner();
 
     final infoContent = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2029,6 +2340,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             ),
           ),
         ],
+        ?conflictBanner,
       ],
     );
 

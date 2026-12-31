@@ -6,6 +6,8 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import '../../main.dart';
+import '../../services/app_log_service.dart';
 
 /// 内置 N 网网页运行模式
 enum NexusWebViewMode {
@@ -33,8 +35,372 @@ class NexusWebViewResult {
   final String? cookieHeader;
   final String? userAgent;
 
-  /// 静默获取失败原因（例如 cf_challenge / not_logged_in / timeout）
+  /// 静默获取失败原因（例如 cf_challenge / not_logged_in / timeout / http_429 / need_manual）
   final String? failureReason;
+}
+
+/// Android 后台同源静默下载会话保活管理器：
+/// 避免每次点击下载都从头冷加载充满广告与大图的重型 MOD 详情页导致超时误弹窗。
+/// 首次热身极轻量同源页后保持活跃（空闲 5 分钟自动销毁释放内存），后续连续下载直接 1 次 POST 0.5 秒出直链。
+class _AndroidSilentNexusSession {
+  static const String _lightweightOriginUrl =
+      'https://www.nexusmods.com/stardewvalley/about';
+
+  static WebViewController? _controller;
+  static OverlayEntry? _entry;
+  static bool _originReady = false;
+  static Timer? _idleTimer;
+  static int _reqSeq = 0;
+  static Completer<NexusWebViewResult>? _pendingCompleter;
+  static int? _pendingReqId;
+  static int? _pendingFileId;
+  static bool _probeSentForCurrentLoad = false;
+  static Future<void> _serialLock = Future.value();
+
+  /// 主动销毁缓存会话（退出/切换登录或遇到异常/CF 质询时重置）
+  static void reset() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    _originReady = false;
+    _probeSentForCurrentLoad = false;
+    _pendingReqId = null;
+    _pendingFileId = null;
+    try {
+      _entry?.remove();
+    } catch (_) {}
+    _entry = null;
+    _controller = null;
+  }
+
+  static void _bumpIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(const Duration(minutes: 5), reset);
+  }
+
+  static void _completePending(NexusWebViewResult res) {
+    final c = _pendingCompleter;
+    _pendingCompleter = null;
+    _pendingReqId = null;
+    _pendingFileId = null;
+    if (c != null && !c.isCompleted) {
+      c.complete(res);
+    }
+  }
+
+  static Future<NexusWebViewResult> fetchDownloadUrl({
+    required BuildContext context,
+    required int fileId,
+    Duration coldTimeout = const Duration(seconds: 16),
+    Duration warmTimeout = const Duration(seconds: 9),
+  }) {
+    final fallbackOverlay = Overlay.maybeOf(context);
+    // 串行化多次快速点击，避免并发共用桥接通道互相覆盖
+    final resultCompleter = Completer<NexusWebViewResult>();
+    _serialLock = _serialLock.catchError((_) {}).then((_) async {
+      try {
+        final res = await _runSingleFetch(
+          fallbackOverlay: fallbackOverlay,
+          fileId: fileId,
+          coldTimeout: coldTimeout,
+          warmTimeout: warmTimeout,
+        );
+        resultCompleter.complete(res);
+      } catch (e) {
+        resultCompleter.complete(
+          NexusWebViewResult(failureReason: 'session_err:$e'),
+        );
+      }
+    });
+    return resultCompleter.future;
+  }
+
+  static Future<NexusWebViewResult> _runSingleFetch({
+    required OverlayState? fallbackOverlay,
+    required int fileId,
+    required Duration coldTimeout,
+    required Duration warmTimeout,
+  }) async {
+    final overlay = rootNavigatorKey.currentState?.overlay ?? fallbackOverlay;
+    if (overlay == null) {
+      return const NexusWebViewResult(failureReason: 'no_overlay');
+    }
+
+    final reqId = ++_reqSeq;
+    final completer = Completer<NexusWebViewResult>();
+    _pendingCompleter = completer;
+    _pendingReqId = reqId;
+    _pendingFileId = fileId;
+
+    final isWarm = _controller != null && _entry != null && _originReady;
+    final effectiveTimeout = isWarm ? warmTimeout : coldTimeout;
+
+    final timer = Timer(effectiveTimeout, () {
+      AppLogService.instance.warn(
+        'SilentDownload',
+        'Android 静默取直链超时（warm=$isWarm, ${effectiveTimeout.inSeconds}s, fileId=$fileId）',
+      );
+      if (!isWarm) {
+        reset();
+      }
+      _completePending(const NexusWebViewResult(failureReason: 'timeout'));
+    });
+
+    try {
+      if (isWarm) {
+        // 已热身同源会话：0 毫秒跳过网页加载，直接发起同源下载直链请求
+        _bumpIdleTimer();
+        await _dispatchFetchJs(_controller!, reqId: reqId, fileId: fileId);
+      } else {
+        // 冷启动：挂载 1x1 隐藏同源 WebView 到根 Overlay 并加载极轻量同源页
+        reset();
+        _pendingCompleter = completer;
+        _pendingReqId = reqId;
+        _pendingFileId = fileId;
+        _probeSentForCurrentLoad = false;
+
+        final ctrl = WebViewController()
+          ..setJavaScriptMode(JavaScriptMode.unrestricted)
+          ..addJavaScriptChannel(
+            'StardewBridge',
+            onMessageReceived: (msg) {
+              try {
+                final data = jsonDecode(msg.message);
+                if (data is Map<String, dynamic>) {
+                  final respReqId = int.tryParse(
+                    data['reqId']?.toString() ?? '',
+                  );
+                  if (respReqId != null &&
+                      _pendingReqId != null &&
+                      respReqId != _pendingReqId) {
+                    return;
+                  }
+                  if (data['defer'] == true) {
+                    // 提前探测时页面尚未就绪，等待 onPageFinished 兜底
+                    _probeSentForCurrentLoad = false;
+                    return;
+                  }
+                  final url = data['url']?.toString() ?? '';
+                  if (url.startsWith('http')) {
+                    _originReady = true;
+                    _bumpIdleTimer();
+                    _completePending(
+                      NexusWebViewResult(
+                        interceptedDownloadUrl: url,
+                        cookieHeader: data['cookie']?.toString(),
+                        userAgent: data['ua']?.toString(),
+                      ),
+                    );
+                    return;
+                  }
+                  final err = data['error']?.toString() ?? 'unknown';
+                  AppLogService.instance.warn(
+                    'SilentDownload',
+                    'Android 静默取直链未命中（reason=$err, warm=$isWarm, fileId=$fileId）',
+                  );
+                  if (err == 'cf_challenge' ||
+                      err == 'not_logged_in' ||
+                      err == 'http_401' ||
+                      err == 'http_403') {
+                    reset();
+                  } else {
+                    _originReady = true;
+                    _bumpIdleTimer();
+                  }
+                  _completePending(NexusWebViewResult(failureReason: err));
+                  return;
+                }
+              } catch (_) {}
+              _completePending(
+                const NexusWebViewResult(failureReason: 'parse_error'),
+              );
+            },
+          );
+
+        ctrl.setNavigationDelegate(
+          NavigationDelegate(
+            onProgress: (progress) async {
+              // 进度达到 65% 即提前尝试同源探测，不等第三方广告图片拖慢加载
+              if (progress < 65 ||
+                  _probeSentForCurrentLoad ||
+                  _pendingCompleter == null ||
+                  _pendingReqId == null ||
+                  _pendingFileId == null) {
+                return;
+              }
+              _probeSentForCurrentLoad = true;
+              await _dispatchFetchJs(
+                ctrl,
+                reqId: _pendingReqId!,
+                fileId: _pendingFileId!,
+                allowDefer: true,
+              );
+            },
+            onPageFinished: (url) async {
+              if (_pendingCompleter == null || _pendingCompleter!.isCompleted) {
+                return;
+              }
+              final lower = url.toLowerCase();
+              if (lower.contains('/auth/sign_in') ||
+                  lower.contains('/login')) {
+                reset();
+                _completePending(
+                  const NexusWebViewResult(failureReason: 'not_logged_in'),
+                );
+                return;
+              }
+              if (!lower.contains('nexusmods.com')) return;
+              if (_probeSentForCurrentLoad) return;
+              _probeSentForCurrentLoad = true;
+              await _dispatchFetchJs(
+                ctrl,
+                reqId: _pendingReqId!,
+                fileId: _pendingFileId!,
+                allowDefer: false,
+              );
+            },
+            onWebResourceError: (_) {
+              // 忽略第三方广告或非主资源的错误，等待主文档就绪或超时
+            },
+          ),
+        );
+
+        final entry = OverlayEntry(
+          builder: (_) => Positioned(
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 1,
+            child: IgnorePointer(
+              child: Opacity(
+                opacity: 0.01,
+                child: WebViewWidget(controller: ctrl),
+              ),
+            ),
+          ),
+        );
+        _controller = ctrl;
+        _entry = entry;
+        overlay.insert(entry);
+        await ctrl.loadRequest(Uri.parse(_lightweightOriginUrl));
+      }
+
+      final res = await completer.future;
+      // 热身会话若因网络闪断/Cookie 失效报异常，主动清掉会话，避免下次继续用坏会话
+      if (isWarm && res.interceptedDownloadUrl == null) {
+        final r = res.failureReason ?? '';
+        if (r == 'timeout' ||
+            r == 'cf_challenge' ||
+            r == 'not_logged_in' ||
+            r == 'http_401' ||
+            r == 'http_403' ||
+            r == 'js_error') {
+          reset();
+        }
+      }
+      return res;
+    } catch (e) {
+      reset();
+      _completePending(NexusWebViewResult(failureReason: 'load_error:$e'));
+      return NexusWebViewResult(failureReason: 'load_error:$e');
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  static Future<void> _dispatchFetchJs(
+    WebViewController ctrl, {
+    required int reqId,
+    required int fileId,
+    bool allowDefer = false,
+  }) async {
+    final js = '''
+      (async function() {
+        const reqId = $reqId;
+        function reply(obj) {
+          try {
+            obj.reqId = reqId;
+            StardewBridge.postMessage(JSON.stringify(obj));
+          } catch (_) {}
+        }
+        try {
+          const host = (location.hostname || '').toLowerCase();
+          if (!host.includes('nexusmods.com')) {
+            if ($allowDefer) { reply({ defer: true }); return; }
+            reply({ error: 'wrong_origin' });
+            return;
+          }
+          const path = (location.pathname || '').toLowerCase();
+          if (path.includes('/auth/sign_in') || path.includes('/login')) {
+            reply({ error: 'not_logged_in' });
+            return;
+          }
+          const title = (document.title || '').toLowerCase();
+          const hasCf = title.includes('just a moment') ||
+              !!document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+              !!document.querySelector('.cf-turnstile') ||
+              !!document.getElementById('challenge-running');
+          if (hasCf) {
+            reply({ error: 'cf_challenge' });
+            return;
+          }
+          if ($allowDefer && document.readyState === 'loading') {
+            reply({ defer: true });
+            return;
+          }
+          const resp = await fetch('/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: 'fid=$fileId&game_id=1303'
+          });
+          const rawText = await resp.text();
+          if (!resp.ok) {
+            if (resp.status === 401) {
+              reply({ error: 'not_logged_in' });
+            } else if (resp.status === 403) {
+              const l = rawText.toLowerCase();
+              reply({ error: (l.includes('cloudflare') || l.includes('just a moment')) ? 'cf_challenge' : 'http_403' });
+            } else {
+              reply({ error: 'http_' + resp.status });
+            }
+            return;
+          }
+          let json = null;
+          try { json = JSON.parse(rawText); } catch (_) {}
+          if (json && json.url && json.url.startsWith('http')) {
+            reply({
+              url: json.url,
+              cookie: document.cookie || '',
+              ua: navigator.userAgent || ''
+            });
+            return;
+          }
+          const lowerTxt = rawText.toLowerCase();
+          if (lowerTxt.includes('log in') || lowerTxt.includes('sign in') || lowerTxt.includes('logged in')) {
+            reply({ error: 'not_logged_in' });
+          } else if (lowerTxt.includes('cloudflare') || lowerTxt.includes('just a moment')) {
+            reply({ error: 'cf_challenge' });
+          } else {
+            reply({ error: 'need_manual' });
+          }
+        } catch (e) {
+          reply({ error: String(e) });
+        }
+      })();
+    ''';
+    try {
+      await ctrl.runJavaScript(js);
+    } catch (_) {
+      if (!allowDefer) {
+        _completePending(const NexusWebViewResult(failureReason: 'js_error'));
+      } else {
+        _probeSentForCurrentLoad = false;
+      }
+    }
+  }
 }
 
 /// App 内置 Nexus Mods 网页容器
@@ -44,178 +410,37 @@ class NexusWebViewPage extends StatefulWidget {
     required this.mode,
     required this.initialUrl,
     required this.title,
+    this.fileId,
   });
 
   final NexusWebViewMode mode;
   final String initialUrl;
   final String title;
 
+  /// 下载接管模式下的文件 ID：用于弹窗内无真人验证时自动合法补探直链并无缝拦截 `Slow Download`
+  final int? fileId;
+
   static bool get isSupportedPlatform => Platform.isAndroid || Platform.isIOS;
 
-  /// 通过 Overlay 真正挂载一个 1x1 透明 WebViewWidget（确保 Android 原生 WebView 处于激活状态），
-  /// 在同源、同 TLS 指纹、同 Cookie 环境下直接请求下载直链。
-  /// 若无需真人验证且已登录，0 弹窗秒拿直链；否则返回具体失败原因交由弹窗让用户本人验证。
+  /// 重置后台同源静默下载会话（登录切换/退出后调用）
+  static void resetSilentSession() => _AndroidSilentNexusSession.reset();
+
+  /// 通过根 Overlay 复用 1x1 透明同源 WebView，在同源、同 TLS 指纹、同 Cookie 环境下秒拿下载直链。
+  /// 若遇 Cloudflare 真人验证或登录失效，绝不绕过，直接返回精准原因交由弹窗让用户本人操作。
   static Future<NexusWebViewResult> trySilentFetchDownloadUrl({
     required BuildContext context,
     required int modId,
     required int fileId,
-    Duration timeout = const Duration(seconds: 9),
+    Duration timeout = const Duration(seconds: 16),
   }) async {
     if (!isSupportedPlatform) {
       return const NexusWebViewResult(failureReason: 'unsupported');
     }
-    final overlay = Overlay.maybeOf(context);
-    if (overlay == null) {
-      return const NexusWebViewResult(failureReason: 'no_overlay');
-    }
-
-    final completer = Completer<NexusWebViewResult>();
-    OverlayEntry? entry;
-    bool finished = false;
-
-    void finish(NexusWebViewResult res) {
-      if (!finished) {
-        finished = true;
-        try {
-          entry?.remove();
-        } catch (_) {}
-        completer.complete(res);
-      }
-    }
-
-    final timer = Timer(
-      timeout,
-      () => finish(const NexusWebViewResult(failureReason: 'timeout')),
+    return _AndroidSilentNexusSession.fetchDownloadUrl(
+      context: context,
+      fileId: fileId,
+      coldTimeout: timeout,
     );
-
-    final ctrl = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..addJavaScriptChannel(
-        'StardewBridge',
-        onMessageReceived: (msg) {
-          try {
-            final data = jsonDecode(msg.message);
-            if (data is Map<String, dynamic>) {
-              final url = data['url']?.toString() ?? '';
-              if (url.startsWith('http')) {
-                finish(
-                  NexusWebViewResult(
-                    interceptedDownloadUrl: url,
-                    cookieHeader: data['cookie']?.toString(),
-                    userAgent: data['ua']?.toString(),
-                  ),
-                );
-                return;
-              }
-              finish(
-                NexusWebViewResult(
-                  failureReason: data['error']?.toString() ?? 'unknown',
-                ),
-              );
-              return;
-            }
-          } catch (_) {}
-          finish(const NexusWebViewResult(failureReason: 'parse_error'));
-        },
-      );
-
-    ctrl.setNavigationDelegate(
-      NavigationDelegate(
-        onPageFinished: (url) async {
-          if (finished) return;
-          final lower = url.toLowerCase();
-          if (lower.contains('/auth/sign_in') || lower.contains('/login')) {
-            finish(const NexusWebViewResult(failureReason: 'not_logged_in'));
-            return;
-          }
-          if (!lower.contains('nexusmods.com')) return;
-
-          // 在真实挂载的同源页面里检测是否遇到真人验证，无验证则直接请求下载直链
-          final js = '''
-            (async function() {
-              try {
-                const title = (document.title || '').toLowerCase();
-                if (title.includes('just a moment') ||
-                    document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
-                    document.getElementById('challenge-running')) {
-                  StardewBridge.postMessage(JSON.stringify({error: 'cf_challenge'}));
-                  return;
-                }
-                const resp = await fetch('/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl', {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                    'X-Requested-With': 'XMLHttpRequest'
-                  },
-                  body: 'fid=$fileId&game_id=1303'
-                });
-                const rawText = await resp.text();
-                if (!resp.ok) {
-                  StardewBridge.postMessage(JSON.stringify({error: 'http_' + resp.status}));
-                  return;
-                }
-                let json = null;
-                try { json = JSON.parse(rawText); } catch (_) {}
-                if (json && json.url && json.url.startsWith('http')) {
-                  StardewBridge.postMessage(JSON.stringify({
-                    url: json.url,
-                    cookie: document.cookie || '',
-                    ua: navigator.userAgent || ''
-                  }));
-                } else {
-                  StardewBridge.postMessage(JSON.stringify({error: 'need_manual'}));
-                }
-              } catch (e) {
-                StardewBridge.postMessage(JSON.stringify({error: String(e)}));
-              }
-            })();
-          ''';
-          try {
-            await ctrl.runJavaScript(js);
-          } catch (_) {
-            finish(const NexusWebViewResult(failureReason: 'js_error'));
-          }
-        },
-        onWebResourceError: (_) {
-          // 忽略非主资源加载失败，等待主页面或超时
-        },
-      ),
-    );
-
-    // 真正挂载到 Overlay 视图树（1x1 不可见且不拦截触摸），激活 Android 原生 WebView 内核
-    entry = OverlayEntry(
-      builder: (_) => Positioned(
-        left: 0,
-        top: 0,
-        width: 1,
-        height: 1,
-        child: IgnorePointer(
-          child: Opacity(
-            opacity: 0.01,
-            child: WebViewWidget(controller: ctrl),
-          ),
-        ),
-      ),
-    );
-    overlay.insert(entry);
-
-    try {
-      await ctrl.loadRequest(
-        Uri.parse(
-          'https://www.nexusmods.com/stardewvalley/mods/$modId?tab=files&file_id=$fileId',
-        ),
-      );
-      return await completer.future;
-    } catch (_) {
-      finish(const NexusWebViewResult(failureReason: 'load_error'));
-      return const NexusWebViewResult(failureReason: 'load_error');
-    } finally {
-      timer.cancel();
-      try {
-        entry.remove();
-      } catch (_) {}
-    }
   }
 
   /// 判断一个 URL 是否是 N 网真实 MOD 压缩包下载直链
@@ -249,13 +474,50 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
   double _pageProgress = 0;
   bool _intercepted = false;
   bool _sawSignInPage = false;
+  String? _statusTip;
 
   @override
   void initState() {
     super.initState();
+    if (widget.mode == NexusWebViewMode.downloadIntercept) {
+      _statusTip = '正在加载 N 网页面；若出现真人验证请手动勾选，若无验证将自动接管下载';
+    }
     if (NexusWebViewPage.isSupportedPlatform) {
       final ctrl = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..addJavaScriptChannel(
+          'StardewPopupBridge',
+          onMessageReceived: (msg) {
+            if (_intercepted) return;
+            try {
+              final data = jsonDecode(msg.message);
+              if (data is! Map<String, dynamic>) return;
+              final type = data['type']?.toString();
+              if (type == 'download_url') {
+                final url = data['url']?.toString() ?? '';
+                if (url.startsWith('http')) {
+                  _intercepted = true;
+                  final cookie = data['cookie']?.toString();
+                  final ua = data['ua']?.toString();
+                  if (mounted) {
+                    Navigator.of(context).pop(
+                      NexusWebViewResult(
+                        interceptedDownloadUrl: url,
+                        cookieHeader:
+                            (cookie != null && cookie.isNotEmpty) ? cookie : null,
+                        userAgent: (ua != null && ua.isNotEmpty) ? ua : null,
+                      ),
+                    );
+                  }
+                }
+              } else if (type == 'status' && mounted) {
+                setState(() {
+                  _statusTip = data['msg']?.toString();
+                });
+              }
+            } catch (_) {}
+          },
+        )
         ..setNavigationDelegate(
           NavigationDelegate(
             onProgress: (p) {
@@ -263,18 +525,83 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
             },
             onPageFinished: (url) async {
               final lower = url.toLowerCase();
-              // 下载模式：精准定位新版 N 网 Web Component <mod-file-download>（穿透 Shadow DOM）并居中滚动
+              // 下载模式：检测有无 CF 真人验证 -> 无验证则合法补探直链 + Hook fetch + 柔和定位下载按钮
               if (widget.mode == NexusWebViewMode.downloadIntercept &&
+                  !_intercepted &&
                   lower.contains('nexusmods.com')) {
+                final fid = widget.fileId ?? 0;
                 try {
                   await _controller?.runJavaScript('''
-                    (function scrollDownloadIntoView() {
+                    (function hookPopupDownload() {
+                      function send(obj) {
+                        try { StardewPopupBridge.postMessage(JSON.stringify(obj)); } catch (_) {}
+                      }
+                      const title = (document.title || '').toLowerCase();
+                      const hasCf = title.includes('just a moment') ||
+                          !!document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+                          !!document.querySelector('.cf-turnstile') ||
+                          !!document.getElementById('challenge-running');
+                      if (hasCf) {
+                        send({ type: 'status', msg: '检测到安全真人验证，请点击勾选验证框，验证后将自动接管下载' });
+                        return;
+                      }
+                      if (!window.__stardewNwPopupFetchHooked) {
+                        window.__stardewNwPopupFetchHooked = true;
+                        const origFetch = window.fetch;
+                        window.fetch = async function(...args) {
+                          const resp = await origFetch.apply(this, args);
+                          try {
+                            const reqUrl = String(args[0] || '');
+                            if (reqUrl.includes('GenerateDownloadUrl')) {
+                              const txt = await resp.clone().text();
+                              const j = JSON.parse(txt);
+                              if (j && j.url && j.url.startsWith('http')) {
+                                send({
+                                  type: 'download_url',
+                                  url: j.url,
+                                  cookie: document.cookie || '',
+                                  ua: navigator.userAgent || ''
+                                });
+                              }
+                            }
+                          } catch (_) {}
+                          return resp;
+                        };
+                      }
+                      // 无真人验证时补探一次直链（解决网速慢刚巧超时的场景），失败则自动定位 Slow Download
+                      const fid = $fid;
+                      if (fid > 0 && !window.__stardewNwPopupProbed) {
+                        window.__stardewNwPopupProbed = true;
+                        fetch('/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl', {
+                          method: 'POST',
+                          credentials: 'include',
+                          headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'X-Requested-With': 'XMLHttpRequest'
+                          },
+                          body: 'fid=' + fid + '&game_id=1303'
+                        }).then(r => r.text()).then(txt => {
+                          try {
+                            const j = JSON.parse(txt);
+                            if (j && j.url && j.url.startsWith('http')) {
+                              send({
+                                type: 'download_url',
+                                url: j.url,
+                                cookie: document.cookie || '',
+                                ua: navigator.userAgent || ''
+                              });
+                              return;
+                            }
+                          } catch (_) {}
+                          send({ type: 'status', msg: '请等待按钮加载后点击下方 Slow Download，将自动接管进下载管理' });
+                        }).catch(() => {});
+                      }
                       var tries = 0;
                       var timer = setInterval(function() {
                         tries++;
                         var comp = document.querySelector('mod-file-download');
                         if (comp) {
-                          comp.scrollIntoView({behavior: 'smooth', block: 'center'});
+                          comp.scrollIntoView({behavior: 'smooth', block: 'start'});
                           clearInterval(timer);
                           return;
                         }
@@ -285,7 +612,7 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
                           return;
                         }
                         if (tries >= 12) clearInterval(timer);
-                      }, 300);
+                      }, 350);
                     })();
                   ''');
                 } catch (_) {}
@@ -298,6 +625,8 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
               }
               if (_sawSignInPage && lower.contains('nexusmods.com')) {
                 _intercepted = true;
+                // 登录成功后重置后台静默会话，确保立刻使用最新 Cookie
+                NexusWebViewPage.resetSilentSession();
                 String? detectedName;
                 try {
                   final raw = await _controller?.runJavaScriptReturningResult(
@@ -368,6 +697,7 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
   @override
   Widget build(BuildContext context) {
     final isLogin = widget.mode == NexusWebViewMode.login;
+    final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
@@ -376,6 +706,7 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
           if (isLogin)
             TextButton(
               onPressed: () {
+                NexusWebViewPage.resetSilentSession();
                 Navigator.of(context).pop(
                   const NexusWebViewResult(loggedIn: true),
                 );
@@ -393,6 +724,28 @@ class _NexusWebViewPageState extends State<NexusWebViewPage> {
         children: [
           if (_pageProgress > 0 && _pageProgress < 1)
             LinearProgressIndicator(value: _pageProgress, minHeight: 2),
+          if (_statusTip != null && _statusTip!.isNotEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.info_outline_rounded,
+                    size: 14,
+                    color: theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _statusTip!,
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: _controller != null
                 ? WebViewWidget(
