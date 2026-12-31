@@ -13,6 +13,7 @@ import 'download_manager_page.dart';
 import 'favorites_page.dart';
 import 'history_page.dart';
 import 'nexus_webview_page.dart';
+import 'sponsor_page.dart';
 
 /// 极简清爽版「我的」页面：只保留账号登录卡片、收藏清单、下载管理、浏览历史与「设置」入口
 class ProfilePage extends StatefulWidget {
@@ -90,6 +91,14 @@ class _ProfilePageState extends State<ProfilePage> {
           translationService: widget.translationService,
           installerService: widget.installerService,
         ),
+      ),
+    );
+  }
+
+  void _openSponsorPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => const SponsorPage(),
       ),
     );
   }
@@ -513,7 +522,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 3. 独立「设置」入口（收纳目录适配、翻译与外观、18+开关、代理、缓存维护）
+                  // 3. 独立「设置」入口（收纳目录适配、翻译与外观、18+开关、代理、缓存维护、检查更新）
                   Card(
                     clipBehavior: Clip.antiAlias,
                     child: ListTile(
@@ -536,9 +545,38 @@ class _ProfilePageState extends State<ProfilePage> {
                         '设置',
                         style: TextStyle(fontWeight: FontWeight.w700),
                       ),
-                      subtitle: const Text('SMAPI 适配、翻译外观、18+ 内容、代理与缓存'),
+                      subtitle: const Text('SMAPI 适配、翻译外观、代理、缓存与检查更新'),
                       trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: _openSettingsPage,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 4. 「支持作者」入口（微信赞赏码 & 支付宝收款码）
+                  Card(
+                    clipBehavior: Clip.antiAlias,
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 4,
+                      ),
+                      leading: CircleAvatar(
+                        radius: 17,
+                        backgroundColor: Colors.amber.withValues(alpha: 0.2),
+                        child: Icon(
+                          Icons.volunteer_activism_rounded,
+                          size: 18,
+                          color: Colors.amber.shade900,
+                        ),
+                      ),
+                      title: const Text(
+                        '支持作者',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: const Text('请开发者喝杯星之果实酒吧的啤酒 🍺'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: _openSponsorPage,
                     ),
                   ),
                 ],

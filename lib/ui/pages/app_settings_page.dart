@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../../services/app_update_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
@@ -33,6 +35,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
   late TextEditingController _proxyHostCtrl;
   late TextEditingController _proxyPortCtrl;
   late TextEditingController _modsDirCtrl;
+  bool _checkingUpdate = false;
 
   @override
   void initState() {
@@ -86,6 +89,192 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
         const SnackBar(content: Text('未在常见路径找到星露谷 Mods 目录，请手动选择。')),
       );
     }
+  }
+
+  /// 检查 GitHub Releases 最新版本，并在软件内直接提供进度下载与安装引导
+  Future<void> _checkForUpdates() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    final messenger = ScaffoldMessenger.of(context);
+    final updateService = AppUpdateService(widget.apiService.dio);
+    try {
+      final info = await updateService.checkForUpdate();
+      if (!mounted) return;
+      if (!info.hasUpdate) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('当前已是最新版本（v${info.currentVersion}）'),
+          ),
+        );
+        return;
+      }
+      await _showUpdateDialog(updateService, info);
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text('检查更新失败，请检查网络或代理设置：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _showUpdateDialog(
+    AppUpdateService updateService,
+    AppReleaseInfo info,
+  ) async {
+    bool downloading = false;
+    double progress = 0;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final theme = Theme.of(ctx);
+          final canInAppDownload =
+              info.downloadUrl != null && info.downloadUrl!.isNotEmpty;
+          return AlertDialog(
+            title: Row(
+              children: [
+                Icon(
+                  Icons.system_update_rounded,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('发现新版本 v${info.latestVersion}'),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '当前版本：v${info.currentVersion}  →  最新版本：v${info.latestVersion}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.primary,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 200),
+                    child: SingleChildScrollView(
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          info.releaseNotes.isNotEmpty
+                              ? info.releaseNotes
+                              : '包含新功能与体验优化。',
+                          style: const TextStyle(fontSize: 12, height: 1.5),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (downloading) ...[
+                    const SizedBox(height: 14),
+                    LinearProgressIndicator(
+                      value: progress > 0 ? progress : null,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      progress > 0
+                          ? '正在下载安装包... ${(progress * 100).toStringAsFixed(1)}%'
+                          : '正在连接 GitHub 下载服务器...',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                  if (errorText != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      errorText!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: downloading ? null : () => Navigator.pop(ctx),
+                child: const Text('暂不更新'),
+              ),
+              OutlinedButton(
+                onPressed: downloading
+                    ? null
+                    : () => launchUrl(
+                          Uri.parse(info.htmlUrl),
+                          mode: LaunchMode.externalApplication,
+                        ),
+                child: const Text('前往发布页'),
+              ),
+              if (canInAppDownload)
+                FilledButton.icon(
+                  onPressed: downloading
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            downloading = true;
+                            progress = 0;
+                            errorText = null;
+                          });
+                          try {
+                            final savedFile =
+                                await updateService.downloadAndApplyUpdate(
+                              release: info,
+                              onProgress: (p) {
+                                if (ctx.mounted) {
+                                  setDialogState(() => progress = p);
+                                }
+                              },
+                            );
+                            if (!ctx.mounted) return;
+                            Navigator.pop(ctx);
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  Platform.isAndroid
+                                      ? '安装包已下载完成，正在拉起系统覆盖安装...'
+                                      : '新版绿色压缩包已下载至 ${savedFile.path}，解压覆盖即可升级！',
+                                ),
+                                duration: const Duration(seconds: 5),
+                              ),
+                            );
+                          } catch (e) {
+                            if (ctx.mounted) {
+                              setDialogState(() {
+                                downloading = false;
+                                errorText = '下载失败：$e';
+                              });
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: Text(
+                    Platform.isAndroid ? '立即下载安装' : '立即下载新版',
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -368,6 +557,80 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                                 );
                               },
                               child: const Text('清理'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 5. 关于与检查更新（最底部）
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '关于与版本更新',
+                            style: theme.textTheme.titleMedium,
+                          ),
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              radius: 17,
+                              backgroundColor:
+                                  theme.colorScheme.primaryContainer,
+                              child: Icon(
+                                Icons.system_update_rounded,
+                                size: 18,
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                            title: const Text(
+                              '检查更新',
+                              style: TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                            subtitle: const Text(
+                              '当前版本 v${AppUpdateService.currentVersion} · GitHub Releases 自动检测',
+                            ),
+                            trailing: FilledButton.tonal(
+                              onPressed:
+                                  _checkingUpdate ? null : _checkForUpdates,
+                              child: _checkingUpdate
+                                  ? const SizedBox(
+                                      width: 15,
+                                      height: 15,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Text('检查更新'),
+                            ),
+                          ),
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              radius: 17,
+                              backgroundColor:
+                                  theme.colorScheme.surfaceContainerHighest,
+                              child: Icon(
+                                Icons.code_rounded,
+                                size: 18,
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            title: const Text('开源仓库'),
+                            subtitle:
+                                const Text('github.com/KK-TN/StardewNW（MIT 协议）'),
+                            trailing: const Icon(Icons.open_in_new_rounded,
+                                size: 17),
+                            onTap: () => launchUrl(
+                              Uri.parse('https://github.com/KK-TN/StardewNW'),
+                              mode: LaunchMode.externalApplication,
                             ),
                           ),
                         ],

@@ -164,6 +164,16 @@ class AndroidStorageService {
     }
   }
 
+  /// 通过 FileProvider 拉起系统安装器覆盖安装新版 APK
+  static Future<bool> installApk(String apkPath) async {
+    if (!Platform.isAndroid) return false;
+    final res = await _channel.invokeMethod<bool>(
+      'installApk',
+      {'apkPath': apkPath},
+    );
+    return res ?? false;
+  }
+
   static Future<String?> requestSmapiSafAccess({
     String subPath = 'Android/data/abc.smapi.gameloader/files/mods',
   }) async {

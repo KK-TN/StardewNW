@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
 import '../../services/download_manager_service.dart';
@@ -229,6 +230,10 @@ class _HomePageState extends State<HomePage> {
         LocalModsPage(
           settingsService: widget.settingsService,
           installerService: widget.installerService,
+          apiService: widget.apiService,
+          compatService: widget.compatService,
+          translationService: widget.translationService,
+          downloadManager: widget.downloadManager,
         ),
         ProfilePage(
           settingsService: widget.settingsService,
@@ -488,11 +493,27 @@ class _HomePageState extends State<HomePage> {
                             child: LayoutBuilder(
                               builder: (context, constraints) {
                                 final w = constraints.maxWidth;
-                                // 手机竖屏默认精致双列宫格，宽屏自动 3~4 列
-                                final crossCount = w >= 1200
-                                    ? 4
-                                    : (w >= 860 ? 3 : 2);
-                                final ratio = w < 600 ? 0.72 : 0.80;
+                                final isDesktop = Platform.isWindows ||
+                                    Platform.isMacOS ||
+                                    Platform.isLinux;
+                                // 桌面端单独调紧凑：普通窗口一排 4 个、全屏宽屏一排 5~6 个；手机端保持原紧凑宫格不变
+                                final int crossCount;
+                                final double ratio;
+                                if (isDesktop) {
+                                  crossCount = w >= 1560
+                                      ? 6
+                                      : (w >= 1220
+                                          ? 5
+                                          : (w >= 820
+                                              ? 4
+                                              : (w >= 580 ? 3 : 2)));
+                                  ratio = w >= 1220
+                                      ? 0.86
+                                      : (w >= 820 ? 0.84 : 0.78);
+                                } else {
+                                  crossCount = w >= 860 ? 3 : 2;
+                                  ratio = w < 600 ? 0.72 : 0.80;
+                                }
                                 return GridView.builder(
                                   controller: _scrollController,
                                   padding: const EdgeInsets.fromLTRB(

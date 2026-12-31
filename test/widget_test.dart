@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stardew_nw/models/mod_models.dart';
+import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
 import 'package:stardew_nw/utils/bbcode_parser.dart';
 
@@ -76,6 +77,16 @@ Fixed a crash in 1.6.
         ),
         isFalse,
       );
+    });
+  });
+
+  group('AppUpdateService 版本对比测试', () {
+    test('能正确比较语义化版本号大小', () {
+      expect(AppUpdateService.isVersionNewer('1.5.0', '1.4.1'), isTrue);
+      expect(AppUpdateService.isVersionNewer('1.5.1', '1.5.0'), isTrue);
+      expect(AppUpdateService.isVersionNewer('2.0.0', '1.9.9'), isTrue);
+      expect(AppUpdateService.isVersionNewer('1.5.0', '1.5.0'), isFalse);
+      expect(AppUpdateService.isVersionNewer('1.4.9', '1.5.0'), isFalse);
     });
   });
 }

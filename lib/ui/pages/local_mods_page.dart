@@ -5,10 +5,15 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 import '../../services/android_storage_service.dart';
+import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
+import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
+import '../../services/smapi_compat_service.dart';
+import '../../services/translation_service.dart';
+import 'mod_detail_page.dart';
 
-/// 本地已安装模组条目模型
+/// 本地已安装模组条目模型（含从 manifest.json UpdateKeys 提取的精确 Nexus Mod ID）
 class LocalInstalledMod {
   const LocalInstalledMod({
     required this.dirPath,
@@ -18,6 +23,7 @@ class LocalInstalledMod {
     required this.author,
     required this.description,
     required this.uniqueId,
+    required this.nexusId,
     required this.enabled,
   });
 
@@ -28,19 +34,28 @@ class LocalInstalledMod {
   final String author;
   final String description;
   final String uniqueId;
+  final int nexusId;
   final bool enabled;
 }
 
-/// 本地模组管理页（Android 优先通过 Shizuku 免 Root 穿透 Android/data；Windows 直读游戏 Mods 目录）
+/// 本地模组管理页（支持自动中文翻译、中文搜索、一键跳回原 MOD 详情页、启停、卸载与一键清空）
 class LocalModsPage extends StatefulWidget {
   const LocalModsPage({
     super.key,
     required this.settingsService,
     required this.installerService,
+    required this.apiService,
+    required this.compatService,
+    required this.translationService,
+    required this.downloadManager,
   });
 
   final SettingsService settingsService;
   final ModInstallerService installerService;
+  final NexusApiService apiService;
+  final SmapiCompatService compatService;
+  final TranslationService translationService;
+  final DownloadManagerService downloadManager;
 
   @override
   State<LocalModsPage> createState() => _LocalModsPageState();
@@ -49,6 +64,9 @@ class LocalModsPage extends StatefulWidget {
 class _LocalModsPageState extends State<LocalModsPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   List<LocalInstalledMod> _mods = [];
+  final Map<String, String> _zhNames = {};
+  final Map<String, String> _zhDescs = {};
+  final Set<String> _resolvingJump = {};
   bool _scanning = false;
   String? _scanError;
   int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用
@@ -75,7 +93,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
   String get _effectiveAndroidModsDir {
     final saved = widget.settingsService.settings.gameModsDir.trim();
     if (saved.isNotEmpty && !saved.startsWith('content://')) {
-      // 自动纠偏旧版配置里的小写 /files/mods 为 SMAPI 实际扫描的大写 /files/Mods
       if (saved.endsWith('abc.smapi.gameloader/files/mods')) {
         return AndroidStorageService.smapiDefaultModsDir;
       }
@@ -93,7 +110,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
         await _scanViaShizuku();
         return;
       }
-      // 若用户手动选择了普通可访问目录（非 Android/data），也尝试直接扫描
       final saved = widget.settingsService.settings.gameModsDir.trim();
       if (saved.isNotEmpty &&
           !saved.contains('Android/data') &&
@@ -142,19 +158,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
               author: (m['author'] ?? '未知作者').toString(),
               description: (m['description'] ?? '').toString(),
               uniqueId: (m['uniqueId'] ?? '').toString(),
+              nexusId: int.tryParse(m['nexusId']?.toString() ?? '') ?? 0,
               enabled: m['enabled'] == true,
             ),
           )
           .toList();
-      found.sort((a, b) {
-        if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
-      if (!mounted) return;
-      setState(() {
-        _mods = found;
-        _scanning = false;
-      });
+      _applyScannedMods(found);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -165,7 +174,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  /// 普通目录扫描（用于 Windows 端或非 Android/data 的普通安卓目录）
+  /// 普通目录扫描（Windows 端与非受限安卓目录）
   Future<void> _scanNormalDirectory(String modsDir) async {
     setState(() {
       _scanning = true;
@@ -197,19 +206,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
             author: manifest?['Author']?.toString() ?? '未知作者',
             description: manifest?['Description']?.toString() ?? '',
             uniqueId: manifest?['UniqueID']?.toString() ?? '',
+            nexusId: _extractNexusId(manifest),
             enabled: isEnabled,
           ),
         );
       }
-      found.sort((a, b) {
-        if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
-      if (!mounted) return;
-      setState(() {
-        _mods = found;
-        _scanning = false;
-      });
+      _applyScannedMods(found);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -218,6 +220,123 @@ class _LocalModsPageState extends State<LocalModsPage> {
         _scanning = false;
       });
     }
+  }
+
+  void _applyScannedMods(List<LocalInstalledMod> found) {
+    found.sort((a, b) {
+      if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    if (!mounted) return;
+    setState(() {
+      _mods = found;
+      _scanning = false;
+    });
+    if (widget.settingsService.settings.autoTranslate) {
+      _translateInstalledMods(found);
+    }
+  }
+
+  /// 后台并发将本地英文模组名与简介自动翻译为中文（带本地缓存，秒开）
+  Future<void> _translateInstalledMods(List<LocalInstalledMod> list) async {
+    for (final mod in list) {
+      final cachedName = widget.translationService.getCached(mod.name);
+      if (cachedName != null && cachedName.isNotEmpty) {
+        _zhNames[mod.folderName] = cachedName;
+      }
+      if (mod.description.isNotEmpty) {
+        final cachedDesc = widget.translationService.getCached(mod.description);
+        if (cachedDesc != null && cachedDesc.isNotEmpty) {
+          _zhDescs[mod.folderName] = cachedDesc;
+        }
+      }
+    }
+    if (mounted) setState(() {});
+
+    // 批量并发翻译尚未缓存的本地模组
+    await Future.wait(
+      list.map((mod) async {
+        if (!_zhNames.containsKey(mod.folderName) && mod.name.isNotEmpty) {
+          final zh = await widget.translationService.translateToZh(mod.name);
+          if (mounted && zh.isNotEmpty) {
+            setState(() => _zhNames[mod.folderName] = zh);
+          }
+        }
+        if (!_zhDescs.containsKey(mod.folderName) &&
+            mod.description.isNotEmpty) {
+          final zhD =
+              await widget.translationService.translateToZh(mod.description);
+          if (mounted && zhD.isNotEmpty) {
+            setState(() => _zhDescs[mod.folderName] = zhD);
+          }
+        }
+      }),
+    );
+  }
+
+  /// 从 manifest.json 的 UpdateKeys 中提取精确的 Nexus Mod 编号（如 ["Nexus:239"] -> 239）
+  int _extractNexusId(Map<String, dynamic>? manifest) {
+    if (manifest == null) return 0;
+    final keys = manifest['UpdateKeys'];
+    if (keys is! List) return 0;
+    final reg = RegExp(r'nexus\s*:\s*(\d+)', caseSensitive: false);
+    for (final k in keys) {
+      final m = reg.firstMatch(k.toString());
+      if (m != null) {
+        return int.tryParse(m.group(1)!) ?? 0;
+      }
+    }
+    return 0;
+  }
+
+  /// 一键跳转到对应原 MOD 的详情页（优先使用精确 Nexus ID，无 ID 时自动按英文名搜索匹配）
+  Future<void> _jumpToOriginalMod(LocalInstalledMod mod) async {
+    if (mod.nexusId > 0) {
+      _pushDetail(mod.nexusId);
+      return;
+    }
+    if (_resolvingJump.contains(mod.folderName)) return;
+    setState(() => _resolvingJump.add(mod.folderName));
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final res = await widget.apiService.fetchMods(
+        keyword: mod.name,
+        count: 5,
+      );
+      if (!mounted) return;
+      if (res.mods.isNotEmpty) {
+        // 优先精确匹配名称，否则取最热门第一条
+        final exact = res.mods.where(
+          (m) => m.name.toLowerCase() == mod.name.toLowerCase(),
+        );
+        final target = exact.isNotEmpty ? exact.first : res.mods.first;
+        _pushDetail(target.modId);
+      } else {
+        messenger.showSnackBar(
+          SnackBar(content: Text('未在 N 网找到与「${mod.name}」匹配的 MOD')),
+        );
+      }
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('匹配原 MOD 失败：$e')));
+    } finally {
+      if (mounted) setState(() => _resolvingJump.remove(mod.folderName));
+    }
+  }
+
+  void _pushDetail(int modId) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ModDetailPage(
+          modId: modId,
+          settingsService: widget.settingsService,
+          apiService: widget.apiService,
+          compatService: widget.compatService,
+          translationService: widget.translationService,
+          installerService: widget.installerService,
+          downloadManager: widget.downloadManager,
+        ),
+      ),
+    );
   }
 
   Future<Map<String, dynamic>?> _readManifestRecursive(
@@ -242,6 +361,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
     try {
       var raw = await file.readAsString();
       if (raw.startsWith('\uFEFF')) raw = raw.substring(1);
+      // 兼容 SMAPI manifest.json 常见单行注释与尾逗号
+      raw = raw.replaceAll(RegExp(r'^\s*//.*$', multiLine: true), '');
       raw = raw.replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) return decoded;
@@ -276,7 +397,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  /// 一键启用 / 禁用
   Future<void> _toggleModEnabled(LocalInstalledMod mod) async {
     final messenger = ScaffoldMessenger.of(context);
     try {
@@ -304,13 +424,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  /// 卸载单个模组
   Future<void> _deleteSingleMod(LocalInstalledMod mod) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('确认卸载模组'),
-        content: Text('确定要删除「${mod.name}」文件夹吗？此操作无法撤销。'),
+        content: Text('确定要删除「${_zhNames[mod.folderName] ?? mod.name}」吗？此操作无法撤销。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -347,7 +466,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  /// 一键清空全部模组
   Future<void> _clearAllMods() async {
     if (_mods.isEmpty) return;
     final confirmed = await showDialog<bool>(
@@ -411,8 +529,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
       if (_filterState == 1 && !m.enabled) return false;
       if (_filterState == 2 && m.enabled) return false;
       if (query.isNotEmpty) {
-        final hay = '${m.name} ${m.author} ${m.folderName} ${m.description}'
-            .toLowerCase();
+        final zhName = _zhNames[m.folderName] ?? '';
+        final zhDesc = _zhDescs[m.folderName] ?? '';
+        final hay =
+            '${m.name} $zhName ${m.author} ${m.folderName} ${m.description} $zhDesc ${m.nexusId}'
+                .toLowerCase();
         if (!hay.contains(query)) return false;
       }
       return true;
@@ -500,7 +621,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         onChanged: (_) => setState(() {}),
                         style: const TextStyle(fontSize: 13),
                         decoration: InputDecoration(
-                          hintText: '搜索已安装的模组名称、作者或文件夹...',
+                          hintText: '支持搜中文译名、英文原名、作者或文件夹...',
                           prefixIcon: const Icon(Icons.search_rounded, size: 18),
                           prefixIconConstraints: const BoxConstraints(
                             minWidth: 34,
@@ -578,7 +699,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             )
                           : visible.isEmpty
                               ? const Center(
-                                  child: Text('当前 SMAPI Mods 目录下暂无模组'),
+                                  child: Text('当前 Mods 目录下暂无符合条件的模组'),
                                 )
                               : RefreshIndicator(
                                   onRefresh: _refreshAll,
@@ -602,7 +723,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
-  /// Android Shizuku 引导卡片（根据实时状态精准展示对应一键操作按钮）
   Widget _buildAndroidShizukuGuide(BuildContext context) {
     final theme = Theme.of(context);
     String title;
@@ -630,7 +750,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
         break;
       case ShizukuStatus.notRunning:
         title = '已安装 Shizuku，但服务尚未启动';
-        desc = '请点下方按钮打开 Shizuku 并点击「启动」（通过手机无线调试），启动完成后回到星露谷NW点「立即连接」即可直接穿透管理 Android/data/abc.smapi.gameloader/files/mods。';
+        desc = '请点下方按钮打开 Shizuku 并点击「启动」（通过手机无线调试），启动完成后回到星露谷NW点「立即连接」即可直接穿透管理 Android/data/abc.smapi.gameloader/files/Mods。';
         primaryAction = Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -736,7 +856,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
             ),
             const SizedBox(height: 8),
             const Text(
-              '绑定星露谷游戏目录下的 Mods 文件夹后，即可直接管理全部已安装模组。',
+              '绑定星露谷游戏目录下的 Mods 文件夹后，即可自动翻译模组名并直接管理全部已安装模组。',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 16),
@@ -765,114 +885,179 @@ class _LocalModsPageState extends State<LocalModsPage> {
 
   Widget _buildModTile(LocalInstalledMod mod) {
     final theme = Theme.of(context);
+    final autoZh = widget.settingsService.settings.autoTranslate;
+    final zhName = autoZh ? _zhNames[mod.folderName] : null;
+    final zhDesc = autoZh ? _zhDescs[mod.folderName] : null;
+    final displayTitle =
+        (zhName != null && zhName.isNotEmpty) ? zhName : mod.name;
+    final displayDesc =
+        (zhDesc != null && zhDesc.isNotEmpty) ? zhDesc : mod.description;
+    final isJumping = _resolvingJump.contains(mod.folderName);
+
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: mod.enabled ? Colors.green : Colors.grey,
-                  ),
-                ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    mod.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: mod.enabled
-                          ? theme.colorScheme.onSurface
-                          : theme.colorScheme.outline,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _jumpToOriginalMod(mod),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: mod.enabled ? Colors.green : Colors.grey,
                     ),
                   ),
-                ),
-                Transform.scale(
-                  scale: 0.82,
-                  child: Switch(
-                    value: mod.enabled,
-                    onChanged: (_) => _toggleModEnabled(mod),
-                  ),
-                ),
-              ],
-            ),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.secondaryContainer
-                        .withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    'v${mod.version}',
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          displayTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: mod.enabled
+                                ? theme.colorScheme.onSurface
+                                : theme.colorScheme.outline,
+                          ),
+                        ),
+                        if (zhName != null && zhName != mod.name)
+                          Text(
+                            mod.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: theme.colorScheme.outline,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
-                ),
-                Text('作者: ${mod.author}', style: const TextStyle(fontSize: 11.5)),
-                Text(
-                  mod.folderName,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: theme.colorScheme.outline,
+                  Transform.scale(
+                    scale: 0.82,
+                    child: Switch(
+                      value: mod.enabled,
+                      onChanged: (_) => _toggleModEnabled(mod),
+                    ),
                   ),
-                ),
-              ],
-            ),
-            if (mod.description.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                mod.description,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+                ],
               ),
-            ],
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                ),
-                onPressed: () => _deleteSingleMod(mod),
-                icon: Icon(
-                  Icons.delete_outline,
-                  size: 14,
-                  color: theme.colorScheme.error,
-                ),
-                label: Text(
-                  '卸载',
+              const SizedBox(height: 2),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.secondaryContainer
+                          .withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      'v${mod.version}',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (mod.nexusId > 0)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primaryContainer
+                            .withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        '#${mod.nexusId}',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: theme.colorScheme.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                  Text('作者: ${mod.author}',
+                      style: const TextStyle(fontSize: 11.5)),
+                ],
+              ),
+              if (displayDesc.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  displayDesc,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11.5,
-                    color: theme.colorScheme.error,
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
+              ],
+              const SizedBox(height: 4),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed:
+                        isJumping ? null : () => _jumpToOriginalMod(mod),
+                    icon: isJumping
+                        ? const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.open_in_new_rounded, size: 14),
+                    label: Text(
+                      isJumping ? '匹配中...' : '查看原 MOD',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: () => _deleteSingleMod(mod),
+                    icon: Icon(
+                      Icons.delete_outline,
+                      size: 14,
+                      color: theme.colorScheme.error,
+                    ),
+                    label: Text(
+                      '卸载',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: theme.colorScheme.error,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

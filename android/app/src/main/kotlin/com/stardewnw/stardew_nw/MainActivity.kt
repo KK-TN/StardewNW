@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.webkit.CookieManager
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -69,7 +70,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(4)
+            .version(5)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -272,6 +273,31 @@ class MainActivity : FlutterActivity() {
                             result.success(cm.getCookie("https://www.nexusmods.com") ?: "")
                         } catch (_: Exception) {
                             result.success("")
+                        }
+                    }
+
+                    "installApk" -> {
+                        val apkPath = call.argument<String>("apkPath") ?: ""
+                        try {
+                            val apkFile = File(apkPath)
+                            if (!apkFile.exists()) {
+                                result.error("APK_NOT_FOUND", "找不到安装包文件", null)
+                            } else {
+                                val apkUri = FileProvider.getUriForFile(
+                                    this,
+                                    "$packageName.fileprovider",
+                                    apkFile
+                                )
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(intent)
+                                result.success(true)
+                            }
+                        } catch (e: Exception) {
+                            result.error("INSTALL_APK_ERR", e.message, null)
                         }
                     }
 

@@ -53,6 +53,7 @@ class SmapiFileService : ISmapiFileService.Stub {
             obj.put("author", manifest?.optString("Author")?.takeIf { it.isNotBlank() } ?: "未知作者")
             obj.put("description", manifest?.optString("Description") ?: "")
             obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
+            obj.put("nexusId", extractNexusId(manifest))
             obj.put("enabled", enabled)
             arr.put(obj)
         }
@@ -247,10 +248,25 @@ class SmapiFileService : ISmapiFileService.Stub {
         return null
     }
 
+    private fun extractNexusId(manifest: JSONObject?): Int {
+        if (manifest == null) return 0
+        val keys = manifest.optJSONArray("UpdateKeys") ?: return 0
+        val reg = Regex("nexus\\s*:\\s*(\\d+)", RegexOption.IGNORE_CASE)
+        for (i in 0 until keys.length()) {
+            val item = keys.optString(i)
+            val m = reg.find(item)
+            if (m != null) {
+                return m.groupValues[1].toIntOrNull() ?: 0
+            }
+        }
+        return 0
+    }
+
     private fun parseManifest(file: File): JSONObject? {
         return try {
             val raw = file.readText(Charsets.UTF_8)
                 .removePrefix("\uFEFF")
+                .replace(Regex("^\\s*//.*$", RegexOption.MULTILINE), "")
                 .replace(Regex(",(\\s*[}\\]])"), "$1")
             JSONObject(raw)
         } catch (_: Exception) {
