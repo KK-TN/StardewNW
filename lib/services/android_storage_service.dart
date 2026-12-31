@@ -132,6 +132,43 @@ class AndroidStorageService {
     return res ?? 0;
   }
 
+  /// 通过 Shizuku 在 SMAPI Mods 目录中反查所有包含指定同名资源文件的已装 MOD
+  static Future<List<Map<String, dynamic>>> shizukuFindPatchMatches({
+    required List<String> fileNames,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final jsonStr = await _channel.invokeMethod<String>(
+      'shizukuFindPatchMatches',
+      {
+        'modsDir': modsDir,
+        'fileNamesJson': jsonEncode(fileNames),
+      },
+    );
+    if (jsonStr == null || jsonStr.isEmpty) return const [];
+    final decoded = jsonDecode(jsonStr);
+    if (decoded is! List) return const [];
+    return decoded.whereType<Map<String, dynamic>>().toList();
+  }
+
+  /// 通过 Shizuku 将补丁 .zip 内的资源文件精准覆盖替换到指定已装 MOD 内部对应子路径
+  static Future<int> shizukuApplyPatchZip({
+    required String zipPath,
+    required String targetModFolder,
+    required List<Map<String, dynamic>> mappings,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<int>(
+      'shizukuApplyPatchZip',
+      {
+        'modsDir': modsDir,
+        'zipPath': zipPath,
+        'targetModFolder': targetModFolder,
+        'mappingsJson': jsonEncode(mappings),
+      },
+    );
+    return res ?? 0;
+  }
+
   // ==================== 基础存储 & Cookie & SAF 通道 ====================
 
   static Future<bool> hasAllFilesAccess() async {

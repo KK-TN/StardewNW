@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
+import '../../services/asset_patch_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
 import '../../services/mod_conflict_service.dart';
@@ -165,6 +166,416 @@ class DownloadManagerPage extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// 纯资源覆盖补丁（无 manifest.json，如单张替换立绘/去纹身图）智能识别与一键覆写流程。
+  /// 返回值：
+  /// - `'handled'`：已作为覆盖补丁处理完毕（覆写成功或用户取消），无需再走普通解压安装；
+  /// - `'fallback_normal'`：属于普通标准 SMAPI 模组，或用户执意按普通模组安装，继续原有安装流程。
+  Future<String> _tryHandleAssetPatchInstall({
+    required BuildContext context,
+    required DownloadedModRecord rec,
+    required String targetModsDir,
+    required bool useAndroidShizuku,
+    required bool canAccessModsDir,
+  }) async {
+    final inspection = await AssetPatchService.inspectZipArchive(rec.localPath);
+    if (!inspection.isAssetPatch || !context.mounted) {
+      return 'fallback_normal';
+    }
+
+    final fileSummary = inspection.patchEntries
+        .take(4)
+        .map((e) => e.fileName)
+        .join('、');
+    final moreSuffix = inspection.patchEntries.length > 4
+        ? ' 等共 ${inspection.patchEntries.length} 个文件'
+        : '（共 ${inspection.patchEntries.length} 个文件）';
+
+    // 未连接本地 Mods 目录 / 未开 Shizuku 时先给出明确提醒
+    if (!canAccessModsDir || targetModsDir.trim().isEmpty) {
+      final forceNormal = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.auto_fix_high_rounded, color: Color(0xFFD97706)),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '检测到图片/资源替换补丁',
+                  style: TextStyle(fontSize: 16),
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            '该压缩包不含 manifest.json，仅包含资源文件：$fileSummary$moreSuffix。\n\n'
+            '此类补丁直接按普通 MOD 安装进游戏通常不会生效，需要覆盖到对应前置主 MOD 的子文件夹内。\n\n'
+            '${Platform.isAndroid ? '请在「本地模组」开启 Shizuku 授权后，再回来点击安装，软件即可自动帮你查找并一键覆盖替换！' : '请先在「我的 → 设置」绑定游戏 Mods 目录，再回来点击安装即可自动查找并一键覆盖替换！'}',
+            style: const TextStyle(fontSize: 13, height: 1.48),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('知道了'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('仍按普通方式导入'),
+            ),
+          ],
+        ),
+      );
+      return forceNormal == true ? 'fallback_normal' : 'handled';
+    }
+
+    final messenger = ScaffoldMessenger.of(context);
+    List<PatchTargetCandidate> candidates = const [];
+    try {
+      candidates = await AssetPatchService.findMatchingInstalledMods(
+        inspection: inspection,
+        patchModName: '${rec.modName} ${rec.fileName}',
+        modsDir: targetModsDir,
+        useAndroidShizuku: useAndroidShizuku,
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('检索本地同名资源失败：$e')),
+      );
+    }
+    if (!context.mounted) return 'handled';
+
+    int selectedIdx = 0;
+    // 为每个候选记录用户微调后的覆盖路径（当同一 MOD 内有多个同名文件时可手动切换）
+    final customRelPaths = <int, Map<String, String>>{};
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final theme = Theme.of(ctx);
+          return AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.auto_fix_high_rounded, color: Color(0xFF1B8A5A)),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '检测到图片/资源替换补丁',
+                    style: TextStyle(fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 420, maxWidth: 440),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.5),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        '压缩包无 manifest.json，含待替换文件：$fileSummary$moreSuffix。\n直接新建文件夹放进 Mods 不会生效，需精准覆盖到前置主 MOD 对应位置。',
+                        style: const TextStyle(fontSize: 12, height: 1.42),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (candidates.isEmpty) ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFD97706).withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color:
+                                const Color(0xFFD97706).withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: const Text(
+                          '暂未在当前 Mods 目录中找到包含同名原文件的已安装模组。\n\n'
+                          '请先下载并安装该补丁的「前置主 MOD」，装好后再回到这里点击安装，软件即可自动锁定位置并一键覆盖！',
+                          style: TextStyle(fontSize: 12.2, height: 1.45),
+                        ),
+                      ),
+                    ] else ...[
+                      Text(
+                        '已为你找到 ${candidates.length} 个包含同名文件的已安装 MOD（默认选中最匹配项）：',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      ...List.generate(candidates.length, (idx) {
+                        final cand = candidates[idx];
+                        final isSelected = idx == selectedIdx;
+                        final overrides = customRelPaths[idx] ?? const {};
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(9),
+                          onTap: () => setDialogState(() => selectedIdx = idx),
+                          child: Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.all(9),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? const Color(0xFF1B8A5A)
+                                      .withValues(alpha: 0.08)
+                                  : theme.colorScheme.surface,
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                color: isSelected
+                                    ? const Color(0xFF1B8A5A)
+                                    : theme.colorScheme.outlineVariant,
+                                width: isSelected ? 1.5 : 1,
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      isSelected
+                                          ? Icons.radio_button_checked_rounded
+                                          : Icons.radio_button_off_rounded,
+                                      size: 18,
+                                      color: isSelected
+                                          ? const Color(0xFF1B8A5A)
+                                          : theme.colorScheme.outline,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        cand.modDisplayName,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    if (idx == 0)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF1B8A5A),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: const Text(
+                                          '最匹配',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    if (!cand.enabled) ...[
+                                      const SizedBox(width: 4),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: theme.colorScheme
+                                              .surfaceContainerHighest,
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: const Text(
+                                          '已禁用',
+                                          style: TextStyle(fontSize: 10),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.only(left: 24, top: 2),
+                                  child: Text(
+                                    '目录：${cand.modFolderName}',
+                                    style: TextStyle(
+                                      fontSize: 10.8,
+                                      color: theme.colorScheme.outline,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 5),
+                                ...cand.mappings.map((m) {
+                                  final curTarget =
+                                      overrides[m.zipEntryPath] ??
+                                          m.targetRelPath;
+                                  final choices =
+                                      cand.ambiguousChoices[m.zipEntryPath];
+                                  return Padding(
+                                    padding: const EdgeInsets.only(
+                                      left: 24,
+                                      bottom: 3,
+                                    ),
+                                    child: choices != null &&
+                                            choices.length > 1 &&
+                                            isSelected
+                                        ? Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                '${m.fileName}（发现多处同名，请选择覆写位置）：',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: theme.colorScheme
+                                                      .onSurfaceVariant,
+                                                ),
+                                              ),
+                                              DropdownButton<String>(
+                                                isExpanded: true,
+                                                isDense: true,
+                                                value: choices.contains(
+                                                        curTarget)
+                                                    ? curTarget
+                                                    : choices.first,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: theme
+                                                      .colorScheme.onSurface,
+                                                ),
+                                                items: choices
+                                                    .map(
+                                                      (c) => DropdownMenuItem(
+                                                        value: c,
+                                                        child: Text(
+                                                          c,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                      ),
+                                                    )
+                                                    .toList(),
+                                                onChanged: (v) {
+                                                  if (v == null) return;
+                                                  setDialogState(() {
+                                                    customRelPaths
+                                                        .putIfAbsent(
+                                                          idx,
+                                                          () => <String,
+                                                              String>{},
+                                                        )[m.zipEntryPath] = v;
+                                                  });
+                                                },
+                                              ),
+                                            ],
+                                          )
+                                        : Text(
+                                            '• ${m.fileName}  →  $curTarget',
+                                            style: const TextStyle(
+                                              fontSize: 11.2,
+                                              height: 1.35,
+                                            ),
+                                          ),
+                                  );
+                                }),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'cancel'),
+                child: const Text('取消'),
+              ),
+              if (candidates.isEmpty &&
+                  onOpenModDetail != null &&
+                  rec.modId > 0)
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, 'open_mod'),
+                  child: const Text('回原 MOD 装前置'),
+                ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'normal'),
+                child: const Text('按普通模组安装'),
+              ),
+              if (candidates.isNotEmpty)
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'patch'),
+                  icon: const Icon(Icons.bolt_rounded, size: 16),
+                  label: const Text('一键覆盖替换'),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (action == 'normal') return 'fallback_normal';
+    if (action == 'open_mod') {
+      if (onOpenModDetail != null && rec.modId > 0) {
+        onOpenModDetail!(rec.modId);
+      }
+      return 'handled';
+    }
+    if (action != 'patch' || candidates.isEmpty) return 'handled';
+
+    final chosen = candidates[selectedIdx];
+    final overrides = customRelPaths[selectedIdx] ?? const {};
+    final finalMappings = chosen.mappings
+        .map(
+          (m) => PatchFileMapping(
+            zipEntryPath: m.zipEntryPath,
+            fileName: m.fileName,
+            targetRelPath: overrides[m.zipEntryPath] ?? m.targetRelPath,
+            exactSubpathMatch: m.exactSubpathMatch,
+          ),
+        )
+        .toList();
+
+    try {
+      final replaced = await AssetPatchService.applyPatchToTargetMod(
+        modsDir: targetModsDir,
+        zipPath: rec.localPath,
+        targetModFolder: chosen.modFolderName,
+        mappings: finalMappings,
+        useAndroidShizuku: useAndroidShizuku,
+      );
+      if (replaced <= 0) {
+        throw Exception('未成功写入覆盖文件（返回码 $replaced）');
+      }
+      await settingsService.markInstalled(rec.localPath);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '覆盖成功！已将 $replaced 个补丁文件精准替换到「${chosen.modDisplayName}」，进游戏即生效。',
+          ),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('补丁覆盖失败：$e')),
+      );
+    }
+    return 'handled';
   }
 
   /// 装入游戏前自动检索本地已装 MOD 冲突（防止同时装入互斥模组）
@@ -405,6 +816,28 @@ class DownloadManagerPage extends StatelessWidget {
                           final messenger = ScaffoldMessenger.of(context);
                           final shizuku =
                               await AndroidStorageService.getShizukuStatus();
+                          final targetDir = (modsDir.isNotEmpty &&
+                                  !modsDir.startsWith('content://') &&
+                                  !modsDir.endsWith(
+                                    'abc.smapi.gameloader/files/mods',
+                                  ))
+                              ? modsDir
+                              : AndroidStorageService.smapiDefaultModsDir;
+                          if (!context.mounted) return;
+
+                          // 先预检是否为「纯图片/资源替换补丁」（无 manifest.json）
+                          final patchStatus =
+                              await _tryHandleAssetPatchInstall(
+                            context: context,
+                            rec: rec,
+                            targetModsDir: targetDir,
+                            useAndroidShizuku: shizuku == ShizukuStatus.ready,
+                            canAccessModsDir: shizuku == ShizukuStatus.ready,
+                          );
+                          if (patchStatus == 'handled' || !context.mounted) {
+                            return;
+                          }
+
                           if (shizuku == ShizukuStatus.ready) {
                             try {
                               messenger.showSnackBar(
@@ -413,13 +846,6 @@ class DownloadManagerPage extends StatelessWidget {
                                   duration: Duration(seconds: 2),
                                 ),
                               );
-                              final targetDir = (modsDir.isNotEmpty &&
-                                      !modsDir.startsWith('content://') &&
-                                      !modsDir.endsWith(
-                                        'abc.smapi.gameloader/files/mods',
-                                      ))
-                                  ? modsDir
-                                  : AndroidStorageService.smapiDefaultModsDir;
                               final count = await AndroidStorageService
                                   .shizukuExtractZip(
                                 zipPath: rec.localPath,
@@ -472,6 +898,21 @@ class DownloadManagerPage extends StatelessWidget {
                               await _confirmInstallIfConflict(context, rec);
                           if (!okToInstall || !context.mounted) return;
                           final messenger = ScaffoldMessenger.of(context);
+
+                          // 先预检是否为「纯图片/资源替换补丁」（无 manifest.json）
+                          final patchStatus =
+                              await _tryHandleAssetPatchInstall(
+                            context: context,
+                            rec: rec,
+                            targetModsDir: modsDir,
+                            useAndroidShizuku: false,
+                            canAccessModsDir: modsDir.trim().isNotEmpty &&
+                                Directory(modsDir).existsSync(),
+                          );
+                          if (patchStatus == 'handled' || !context.mounted) {
+                            return;
+                          }
+
                           try {
                             final msg =
                                 await installerService.extractZipToModsDir(

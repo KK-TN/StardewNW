@@ -31,7 +31,7 @@ class AppReleaseInfo {
 /// 具备双通道容灾：优先 GitHub REST API；若公共代理节点触发 403 API 限流，
 /// 自动无感降级到 `releases/latest` 网页 302 重定向解析，永不限流！
 class AppUpdateService extends ChangeNotifier {
-  static const String currentVersion = '1.8.7';
+  static const String currentVersion = '1.8.8';
   static const String latestReleaseApi =
       'https://api.github.com/repos/KK-TN/StardewNW/releases/latest';
   static const String latestReleasePage =

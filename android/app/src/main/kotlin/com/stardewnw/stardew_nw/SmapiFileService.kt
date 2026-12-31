@@ -189,6 +189,149 @@ class SmapiFileService : ISmapiFileService.Stub {
         return copiedFileCount
     }
 
+    override fun findPatchMatchesJson(modsDirPath: String?, fileNamesJson: String?): String {
+        val dir = File(modsDirPath ?: return "[]")
+        if (!dir.exists() || !dir.isDirectory) return "[]"
+
+        val targetNames = mutableSetOf<String>()
+        try {
+            val arr = JSONArray(fileNamesJson ?: "[]")
+            for (i in 0 until arr.length()) {
+                val n = arr.optString(i).trim().lowercase()
+                if (n.isNotEmpty()) targetNames.add(n)
+            }
+        } catch (_: Exception) {
+            return "[]"
+        }
+        if (targetNames.isEmpty()) return "[]"
+
+        val outArr = JSONArray()
+        for (child in dir.listFiles() ?: emptyArray()) {
+            if (!child.isDirectory) continue
+            val folderName = child.name
+            val enabled = !folderName.startsWith(".")
+            val matchedPaths = mutableListOf<String>()
+            collectMatchingRelPaths(child, child, 0, targetNames, matchedPaths)
+            if (matchedPaths.isEmpty()) continue
+
+            val manifest = findManifest(child, 0)
+            val obj = JSONObject()
+            obj.put("folderName", folderName)
+            obj.put(
+                "name",
+                manifest?.optString("Name")?.takeIf { it.isNotBlank() }
+                    ?: if (enabled) folderName else folderName.removePrefix(".")
+            )
+            obj.put("nexusId", extractNexusId(manifest))
+            obj.put("enabled", enabled)
+            val pathsJson = JSONArray()
+            for (p in matchedPaths) pathsJson.put(p)
+            obj.put("matchedPaths", pathsJson)
+            outArr.put(obj)
+        }
+        return outArr.toString()
+    }
+
+    override fun applyPatchZipToMod(
+        modsDirPath: String?,
+        zipPath: String?,
+        targetModFolder: String?,
+        mappingsJson: String?
+    ): Int {
+        if (modsDirPath.isNullOrBlank() || zipPath.isNullOrBlank() || targetModFolder.isNullOrBlank()) {
+            return -1
+        }
+        val baseModsDir = File(modsDirPath)
+        val targetModDir = File(baseModsDir, targetModFolder)
+        if (!targetModDir.exists() || !targetModDir.isDirectory) return -2
+        val zipFile = File(zipPath)
+        if (!zipFile.exists()) return -3
+
+        val canonicalMods = baseModsDir.canonicalPath
+        val canonicalTargetRoot = targetModDir.canonicalPath
+        if (!canonicalTargetRoot.startsWith(canonicalMods)) return -4
+
+        // 映射：标准化 zipEntry -> 需要覆写的一个或多个 targetRelPath
+        val targetsByZipEntry = mutableMapOf<String, MutableList<String>>()
+        try {
+            val arr = JSONArray(mappingsJson ?: "[]")
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val ze = item.optString("zipEntry").replace("\\", "/").trimStart('/')
+                val rel = item.optString("targetRelPath").replace("\\", "/").trimStart('/')
+                if (ze.isNotEmpty() && rel.isNotEmpty() && !rel.contains("..")) {
+                    targetsByZipEntry.getOrPut(ze) { mutableListOf() }.add(rel)
+                }
+            }
+        } catch (_: Exception) {
+            return -5
+        }
+        if (targetsByZipEntry.isEmpty()) return 0
+
+        var replacedCount = 0
+        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+            val buffer = ByteArray(16384)
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val cleanEntry = entry.name.replace("\\", "/").trimStart('/')
+                val destRels = if (!entry.isDirectory) targetsByZipEntry[cleanEntry] else null
+                if (destRels != null && destRels.isNotEmpty()) {
+                    val data = zis.readBytes()
+                    for (rel in destRels) {
+                        val outFile = File(targetModDir, rel)
+                        val canonicalOut = outFile.canonicalPath
+                        if (!canonicalOut.startsWith(canonicalTargetRoot)) continue
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos -> fos.write(data) }
+                        outFile.setReadable(true, false)
+                        outFile.setWritable(true, false)
+                        replacedCount++
+                    }
+                } else {
+                    // 跳过无需写入的条目
+                    while (zis.read(buffer) > 0) {
+                        // consume
+                    }
+                }
+                zis.closeEntry()
+            }
+        }
+
+        if (replacedCount > 0) {
+            fixPermissionsRecursive(targetModDir)
+            try {
+                val safePath = targetModDir.absolutePath.replace("\"", "\\\"")
+                val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+        }
+        return replacedCount
+    }
+
+    private fun collectMatchingRelPaths(
+        modRoot: File,
+        current: File,
+        depth: Int,
+        targetNames: Set<String>,
+        out: MutableList<String>
+    ) {
+        if (depth > 6) return
+        val rootPath = modRoot.absolutePath.trimEnd(File.separatorChar) + File.separator
+        for (item in current.listFiles() ?: emptyArray()) {
+            if (item.isDirectory) {
+                collectMatchingRelPaths(modRoot, item, depth + 1, targetNames, out)
+            } else if (item.isFile) {
+                if (targetNames.contains(item.name.lowercase())) {
+                    val rel = item.absolutePath
+                        .removePrefix(rootPath)
+                        .replace("\\", "/")
+                    out.add(rel)
+                }
+            }
+        }
+    }
+
     private fun collectModRoots(dir: File, out: MutableList<File>) {
         val manifest = File(dir, "manifest.json")
         if (manifest.exists() && manifest.isFile) {

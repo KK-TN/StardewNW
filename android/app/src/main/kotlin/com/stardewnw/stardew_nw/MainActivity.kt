@@ -70,7 +70,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(5)
+            .version(6)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -231,6 +231,43 @@ class MainActivity : FlutterActivity() {
                                 runOnUiThread { result.success(count) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("SHIZUKU_EXTRACT_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuFindPatchMatches" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val fileNamesJson = call.argument<String>("fileNamesJson") ?: "[]"
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val json = svc.findPatchMatchesJson(modsDir, fileNamesJson)
+                                runOnUiThread { result.success(json) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_PATCH_FIND_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuApplyPatchZip" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val zipPath = call.argument<String>("zipPath") ?: ""
+                        val targetModFolder = call.argument<String>("targetModFolder") ?: ""
+                        val mappingsJson = call.argument<String>("mappingsJson") ?: "[]"
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val count = svc.applyPatchZipToMod(
+                                    modsDir,
+                                    zipPath,
+                                    targetModFolder,
+                                    mappingsJson
+                                )
+                                runOnUiThread { result.success(count) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_PATCH_APPLY_ERR", e.message, null) }
                             }
                         }
                     }

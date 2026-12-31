@@ -1,9 +1,13 @@
+import 'dart:io';
+import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stardew_nw/models/mod_models.dart';
 import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
+import 'package:stardew_nw/services/asset_patch_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
 import 'package:stardew_nw/services/mod_conflict_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
@@ -701,6 +705,97 @@ Fixed a crash in 1.6.
       expect(svc.isMostlyChinese('(https://twitter.com/FlashShifter)'), isTrue);
       expect(svc.isMostlyChinese('星露谷物语扩展主文件'), isTrue);
       expect(svc.isMostlyChinese('Immersive Farm 2 Remastered'), isFalse);
+    });
+  });
+
+  group('AssetPatchService 纯图片/资源覆盖补丁智能识别与覆写测试', () {
+    test('能区分标准 SMAPI 模组与纯图片补丁、按关键词精准排序目标 MOD 并成功覆写真实文件', () async {
+      // 1. 标准 SMAPI 模组（含 manifest.json）绝不被误判为补丁
+      final standard = AssetPatchService.inspectArchiveEntries(const [
+        (path: '[CP] MyMod/manifest.json', size: 120),
+        (path: '[CP] MyMod/assets/Robin.png', size: 2048),
+      ]);
+      expect(standard.hasManifest, isTrue);
+      expect(standard.isAssetPatch, isFalse);
+
+      // 2. 纯图片补丁（无 manifest.json，外带一层包装目录 + __MACOSX 垃圾文件）准确识别并剥壳
+      final patch = AssetPatchService.inspectArchiveEntries(const [
+        (path: '__MACOSX/RobinNoTattoo/._Robin.png', size: 50),
+        (path: 'RobinNoTattoo/assets/Robin.png', size: 4096),
+      ]);
+      expect(patch.hasManifest, isFalse);
+      expect(patch.isAssetPatch, isTrue);
+      expect(patch.patchEntries.length, 1);
+      expect(patch.patchEntries.first.normalizedRelPath, 'assets/Robin.png');
+
+      // 3. 多个本地肖像 MOD 都有 Robin.png 时，按补丁名称关键词重叠把真正的前置肖像包排在第一位
+      final ranked = AssetPatchService.rankCandidates(
+        rawModMatches: [
+          {
+            'folderName': '[CP] Seasonal Cute Characters',
+            'name': 'Seasonal Cute Characters',
+            'nexusId': 5450,
+            'enabled': true,
+            'matchedPaths': ['assets/Portraits/Robin.png'],
+          },
+          {
+            'folderName': '[CP] Anime Style Skimpy Portraits',
+            'name': 'Anime Style Skimpy Portraits for Non-marriageable NPC',
+            'nexusId': 35000,
+            'enabled': true,
+            'matchedPaths': ['assets/Robin.png'],
+          },
+        ],
+        patchEntries: patch.patchEntries,
+        patchModName:
+            "Robin's Portrait Without Spade Tattoo - Anime Style Skimpy Portraits",
+      );
+      expect(ranked.length, 2);
+      expect(ranked.first.modFolderName, '[CP] Anime Style Skimpy Portraits');
+      expect(ranked.first.mappings.first.targetRelPath, 'assets/Robin.png');
+      expect(ranked.first.mappings.first.exactSubpathMatch, isTrue);
+
+      // 4. 真实临时磁盘目录端到端覆盖替换验证
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_patch_');
+      try {
+        final modsDir = Directory(p.join(tmpDir.path, 'Mods'));
+        final targetAssets = Directory(
+          p.join(modsDir.path, '[CP] Anime Style Skimpy Portraits', 'assets'),
+        );
+        await targetAssets.create(recursive: true);
+        final origRobin = File(p.join(targetAssets.path, 'Robin.png'));
+        await origRobin.writeAsBytes([1, 2, 3, 4]);
+
+        // 构造一个真实补丁 .zip
+        final arch = Archive()
+          ..addFile(
+            ArchiveFile('RobinNoTattoo/assets/Robin.png', 4, [9, 8, 7, 6]),
+          );
+        final zipFile = File(p.join(tmpDir.path, 'robin_patch.zip'));
+        await zipFile.writeAsBytes(ZipEncoder().encode(arch)!);
+
+        final inspectedZip =
+            await AssetPatchService.inspectZipArchive(zipFile.path);
+        expect(inspectedZip.isAssetPatch, isTrue);
+
+        final found = await AssetPatchService.findMatchingInstalledMods(
+          inspection: inspectedZip,
+          patchModName: 'Anime Style Skimpy Portraits Robin',
+          modsDir: modsDir.path,
+        );
+        expect(found.length, 1);
+
+        final replaced = await AssetPatchService.applyPatchToTargetMod(
+          modsDir: modsDir.path,
+          zipPath: zipFile.path,
+          targetModFolder: found.first.modFolderName,
+          mappings: found.first.mappings,
+        );
+        expect(replaced, 1);
+        expect(await origRobin.readAsBytes(), [9, 8, 7, 6]);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
     });
   });
 }
