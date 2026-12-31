@@ -63,7 +63,7 @@ class AnnouncementService extends ChangeNotifier {
     title: '🍺 来自鹈鹕镇的一封信 · 农夫入谷须知',
     date: '2026-12-31',
     tag: '入谷须知',
-    forcePopup: false,
+    forcePopup: true,
     content:
         '亲爱的农夫：\n'
         '欢迎来到 星露谷NW！这里是一座为中文星露谷玩家搭建的免费开源 MOD 小屋，希望能帮你省下翻英文、找前置、手动解包的折腾时间。\n\n'

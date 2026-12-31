@@ -326,9 +326,9 @@ Fixed a crash in 1.6.
       final svc = AnnouncementService(Dio());
       await svc.init();
 
-      // 首次启动含首期默认公告（id=1, forcePopup=false）：亮小红点但不强弹
+      // 首次启动含首期入谷须知公告（id=1, forcePopup=true）：开屏强调弹出一次并亮小红点
       expect(svc.hasUnread, isTrue);
-      expect(svc.shouldForcePopup, isFalse);
+      expect(svc.shouldForcePopup, isTrue);
 
       // 用户点击阅读后小红点立刻熄灭
       await svc.markLatestRead();
