@@ -169,6 +169,57 @@ class AndroidStorageService {
     return res ?? 0;
   }
 
+  /// 在 Android App 主进程用 7-Zip-JBinding 原生引擎解压 .rar(含 RAR5) / .7z / .zip 到暂存目录
+  static Future<int> extractArchiveToDir({
+    required String archivePath,
+    required String outputDir,
+  }) async {
+    final res = await _channel.invokeMethod<int>(
+      'extractArchiveToDir',
+      {
+        'archivePath': archivePath,
+        'outputDir': outputDir,
+      },
+    );
+    return res ?? 0;
+  }
+
+  /// 通过 Shizuku 将已解包好的暂存目录安装进 SMAPI 手机版 Mods 目录（自动识别 manifest.json 并赋权）
+  static Future<int> shizukuInstallFromStagingDir({
+    required String stagingDir,
+    required String fallbackFolderName,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<int>(
+      'shizukuInstallFromStagingDir',
+      {
+        'modsDir': modsDir,
+        'stagingDir': stagingDir,
+        'fallbackFolderName': fallbackFolderName,
+      },
+    );
+    return res ?? 0;
+  }
+
+  /// 通过 Shizuku 将已解包暂存目录中的补丁文件精准覆盖替换到目标已装 MOD 对应路径
+  static Future<int> shizukuApplyPatchFromStagingDir({
+    required String stagingDir,
+    required String targetModFolder,
+    required List<Map<String, dynamic>> mappings,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<int>(
+      'shizukuApplyPatchFromStagingDir',
+      {
+        'modsDir': modsDir,
+        'stagingDir': stagingDir,
+        'targetModFolder': targetModFolder,
+        'mappingsJson': jsonEncode(mappings),
+      },
+    );
+    return res ?? 0;
+  }
+
   // ==================== 基础存储 & Cookie & SAF 通道 ====================
 
   static Future<bool> hasAllFilesAccess() async {

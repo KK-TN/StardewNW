@@ -793,6 +793,32 @@ Fixed a crash in 1.6.
         );
         expect(replaced, 1);
         expect(await origRobin.readAsBytes(), [9, 8, 7, 6]);
+
+        // 5. 全格式统一暂存目录模式（模拟 .rar / .7z 解包后 inspectStagingDir + applyPatchFromStagingDir）
+        final staging =
+            await AssetPatchService.extractArchiveToStagingDir(zipFile.path);
+        try {
+          final stagedInspect =
+              await AssetPatchService.inspectStagingDir(staging);
+          expect(stagedInspect.isAssetPatch, isTrue);
+          await origRobin.writeAsBytes([1, 1, 1, 1]);
+          final stagedFound = await AssetPatchService.findMatchingInstalledMods(
+            inspection: stagedInspect,
+            patchModName: 'Anime Style Skimpy Portraits Robin',
+            modsDir: modsDir.path,
+          );
+          final stagedReplaced =
+              await AssetPatchService.applyPatchFromStagingDir(
+            modsDir: modsDir.path,
+            stagingDir: staging,
+            targetModFolder: stagedFound.first.modFolderName,
+            mappings: stagedFound.first.mappings,
+          );
+          expect(stagedReplaced, 1);
+          expect(await origRobin.readAsBytes(), [9, 8, 7, 6]);
+        } finally {
+          if (await staging.exists()) await staging.delete(recursive: true);
+        }
       } finally {
         await tmpDir.delete(recursive: true);
       }

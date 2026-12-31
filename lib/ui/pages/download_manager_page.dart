@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
 import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/asset_patch_service.dart';
@@ -168,18 +169,19 @@ class DownloadManagerPage extends StatelessWidget {
     );
   }
 
-  /// 纯资源覆盖补丁（无 manifest.json，如单张替换立绘/去纹身图）智能识别与一键覆写流程。
+  /// 纯资源覆盖补丁（无 manifest.json，如单张替换立绘/去纹身图，通吃 .zip/.rar/.7z）智能识别与一键覆写流程。
   /// 返回值：
   /// - `'handled'`：已作为覆盖补丁处理完毕（覆写成功或用户取消），无需再走普通解压安装；
   /// - `'fallback_normal'`：属于普通标准 SMAPI 模组，或用户执意按普通模组安装，继续原有安装流程。
   Future<String> _tryHandleAssetPatchInstall({
     required BuildContext context,
     required DownloadedModRecord rec,
+    required Directory stagingDir,
     required String targetModsDir,
     required bool useAndroidShizuku,
     required bool canAccessModsDir,
   }) async {
-    final inspection = await AssetPatchService.inspectZipArchive(rec.localPath);
+    final inspection = await AssetPatchService.inspectStagingDir(stagingDir);
     if (!inspection.isAssetPatch || !context.mounted) {
       return 'fallback_normal';
     }
@@ -552,9 +554,9 @@ class DownloadManagerPage extends StatelessWidget {
         .toList();
 
     try {
-      final replaced = await AssetPatchService.applyPatchToTargetMod(
+      final replaced = await AssetPatchService.applyPatchFromStagingDir(
         modsDir: targetModsDir,
-        zipPath: rec.localPath,
+        stagingDir: stagingDir,
         targetModFolder: chosen.modFolderName,
         mappings: finalMappings,
         useAndroidShizuku: useAndroidShizuku,
@@ -825,51 +827,55 @@ class DownloadManagerPage extends StatelessWidget {
                               : AndroidStorageService.smapiDefaultModsDir;
                           if (!context.mounted) return;
 
-                          // 先预检是否为「纯图片/资源替换补丁」（无 manifest.json）
-                          final patchStatus =
-                              await _tryHandleAssetPatchInstall(
-                            context: context,
-                            rec: rec,
-                            targetModsDir: targetDir,
-                            useAndroidShizuku: shizuku == ShizukuStatus.ready,
-                            canAccessModsDir: shizuku == ShizukuStatus.ready,
-                          );
-                          if (patchStatus == 'handled' || !context.mounted) {
-                            return;
-                          }
+                          // 统一全格式解包到暂存目录（完整支持 .zip / .rar[含RAR5] / .7z）
+                          Directory? stagingDir;
+                          try {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text('正在解包并检测压缩包结构（支持 ZIP/RAR/7Z）...'),
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
+                            stagingDir = await AssetPatchService
+                                .extractArchiveToStagingDir(rec.localPath);
+                            if (!context.mounted) return;
 
-                          if (shizuku == ShizukuStatus.ready) {
-                            try {
-                              messenger.showSnackBar(
-                                const SnackBar(
-                                  content: Text('正在通过 Shizuku 直接解压装入 SMAPI...'),
-                                  duration: Duration(seconds: 2),
-                                ),
-                              );
+                            // 预检是否为「纯图片/资源替换补丁」（无 manifest.json）
+                            final patchStatus =
+                                await _tryHandleAssetPatchInstall(
+                              context: context,
+                              rec: rec,
+                              stagingDir: stagingDir,
+                              targetModsDir: targetDir,
+                              useAndroidShizuku: shizuku == ShizukuStatus.ready,
+                              canAccessModsDir: shizuku == ShizukuStatus.ready,
+                            );
+                            if (patchStatus == 'handled' || !context.mounted) {
+                              return;
+                            }
+
+                            if (shizuku == ShizukuStatus.ready) {
+                              final fallbackName =
+                                  p.basenameWithoutExtension(rec.localPath);
                               final count = await AndroidStorageService
-                                  .shizukuExtractZip(
-                                zipPath: rec.localPath,
+                                  .shizukuInstallFromStagingDir(
+                                stagingDir: stagingDir.path,
+                                fallbackFolderName: fallbackName,
                                 modsDir: targetDir,
                               );
-                              if (count < 0) {
-                                throw Exception('压缩包不存在或无法写入目录（错误码 $count）');
+                              if (count <= 0) {
+                                throw Exception('未写入任何有效文件（错误码 $count）');
                               }
                               await settingsService.markInstalled(rec.localPath);
                               messenger.showSnackBar(
                                 SnackBar(
                                   content: Text(
-                                    '已直接装入 SMAPI 手机版（共解压 $count 个文件）！进游戏即可生效。',
+                                    '已直接装入 SMAPI 手机版（共写入 $count 个文件）！进游戏即可生效。',
                                   ),
                                 ),
                               );
-                            } catch (e) {
-                              messenger.showSnackBar(
-                                SnackBar(content: Text('Shizuku 安装失败：$e')),
-                              );
-                            }
-                          } else {
-                            // 未启动 Shizuku 时自动回退为分享给 SMAPI Launcher 导入
-                            try {
+                            } else {
+                              // 未启动 Shizuku 时自动回退为分享给 SMAPI Launcher 导入
                               await installerService.shareZipToAndroidSmapi(
                                 rec.localPath,
                                 rec.modName,
@@ -877,14 +883,22 @@ class DownloadManagerPage extends StatelessWidget {
                               messenger.showSnackBar(
                                 const SnackBar(
                                   content: Text(
-                                    '提示：在「本地模组」开启 Shizuku 后，点此即可直接静默装入游戏无需分享。',
+                                    '提示：在「本地模组」开启 Shizuku 后，点此即可直接静默装入 ZIP/RAR/7Z 无需分享。',
                                   ),
                                 ),
                               );
-                            } catch (e) {
-                              messenger.showSnackBar(
-                                SnackBar(content: Text(e.toString())),
-                              );
+                            }
+                          } catch (e) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('安装失败：$e')),
+                            );
+                          } finally {
+                            if (stagingDir != null) {
+                              try {
+                                if (await stagingDir.exists()) {
+                                  await stagingDir.delete(recursive: true);
+                                }
+                              } catch (_) {}
                             }
                           }
                         },
@@ -899,32 +913,47 @@ class DownloadManagerPage extends StatelessWidget {
                           if (!okToInstall || !context.mounted) return;
                           final messenger = ScaffoldMessenger.of(context);
 
-                          // 先预检是否为「纯图片/资源替换补丁」（无 manifest.json）
-                          final patchStatus =
-                              await _tryHandleAssetPatchInstall(
-                            context: context,
-                            rec: rec,
-                            targetModsDir: modsDir,
-                            useAndroidShizuku: false,
-                            canAccessModsDir: modsDir.trim().isNotEmpty &&
-                                Directory(modsDir).existsSync(),
-                          );
-                          if (patchStatus == 'handled' || !context.mounted) {
-                            return;
-                          }
-
+                          Directory? stagingDir;
                           try {
+                            stagingDir = await AssetPatchService
+                                .extractArchiveToStagingDir(rec.localPath);
+                            if (!context.mounted) return;
+
+                            // 预检是否为「纯图片/资源替换补丁」（无 manifest.json）
+                            final patchStatus =
+                                await _tryHandleAssetPatchInstall(
+                              context: context,
+                              rec: rec,
+                              stagingDir: stagingDir,
+                              targetModsDir: modsDir,
+                              useAndroidShizuku: false,
+                              canAccessModsDir: modsDir.trim().isNotEmpty &&
+                                  Directory(modsDir).existsSync(),
+                            );
+                            if (patchStatus == 'handled' || !context.mounted) {
+                              return;
+                            }
+
                             final msg =
                                 await installerService.extractZipToModsDir(
                               zipPath: rec.localPath,
                               modsDirPath: modsDir,
+                              existingStagingDir: stagingDir,
                             );
                             await settingsService.markInstalled(rec.localPath);
                             messenger.showSnackBar(SnackBar(content: Text(msg)));
                           } catch (e) {
                             messenger.showSnackBar(
-                              SnackBar(content: Text(e.toString())),
+                              SnackBar(content: Text('安装失败：$e')),
                             );
+                          } finally {
+                            if (stagingDir != null) {
+                              try {
+                                if (await stagingDir.exists()) {
+                                  await stagingDir.delete(recursive: true);
+                                }
+                              } catch (_) {}
+                            }
                           }
                         },
                         icon: const Icon(Icons.unarchive_outlined, size: 16),

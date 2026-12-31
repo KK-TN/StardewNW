@@ -9,4 +9,6 @@ interface ISmapiFileService {
     int extractZipToMods(String modsDirPath, String zipPath) = 5;
     String findPatchMatchesJson(String modsDirPath, String fileNamesJson) = 6;
     int applyPatchZipToMod(String modsDirPath, String zipPath, String targetModFolder, String mappingsJson) = 7;
+    int installFromStagingDir(String modsDirPath, String stagingDirPath, String fallbackFolderName) = 8;
+    int applyPatchFromStagingDir(String modsDirPath, String stagingDirPath, String targetModFolder, String mappingsJson) = 9;
 }

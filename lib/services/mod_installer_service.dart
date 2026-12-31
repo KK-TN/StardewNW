@@ -1,11 +1,11 @@
 import 'dart:io';
-import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/mod_models.dart';
+import 'asset_patch_service.dart';
 import 'nexus_api_service.dart';
 
 /// 双模式下载与双端（Windows / Android SMAPI 手机版）安装服务
@@ -70,16 +70,13 @@ class ModInstallerService {
     return File(savePath);
   }
 
-  /// 将已下载的 `.zip` MOD 压缩包一键解压安装到指定的星露谷 `Mods` 目录
+  /// 将已下载的 `.zip` / `.rar` / `.7z` MOD 压缩包一键解压安装到指定的星露谷 `Mods` 目录
   /// 自动暂存解包 -> 递归识别全部 manifest.json -> 自动剥壳/防散包/兼容多 MOD 合集包，防 Zip Slip 路径穿越。
   Future<String> extractZipToModsDir({
     required String zipPath,
     required String modsDirPath,
+    Directory? existingStagingDir,
   }) async {
-    final zipFile = File(zipPath);
-    if (!await zipFile.exists()) {
-      throw Exception('找不到压缩包文件：$zipPath');
-    }
     if (modsDirPath.trim().isEmpty) {
       throw Exception('尚未绑定星露谷 Mods 目录，请先在「我的 → 设置」中选择游戏 Mods 文件夹。');
     }
@@ -88,38 +85,13 @@ class ModInstallerService {
       await targetRoot.create(recursive: true);
     }
 
-    final bytes = await zipFile.readAsBytes();
-    final archive = ZipDecoder().decodeBytes(bytes);
-    if (archive.isEmpty) {
-      throw Exception('压缩包内容为空或格式不受支持（目前支持 .zip 格式）。');
-    }
-
-    final staging = Directory(
-      p.join(
-        targetRoot.parent.path,
-        '.stardewnw_staging_${DateTime.now().millisecondsSinceEpoch}',
-      ),
-    );
-    if (await staging.exists()) await staging.delete(recursive: true);
-    await staging.create(recursive: true);
+    final ownsStaging = existingStagingDir == null;
+    final staging = existingStagingDir ??
+        await AssetPatchService.extractArchiveToStagingDir(zipPath);
 
     int copiedCount = 0;
     try {
       final canonicalStaging = p.canonicalize(staging.path);
-      for (final entry in archive) {
-        final outPath = p.canonicalize(p.join(canonicalStaging, entry.name));
-        if (!p.isWithin(canonicalStaging, outPath) &&
-            outPath != canonicalStaging) {
-          continue;
-        }
-        if (entry.isFile) {
-          final outFile = File(outPath);
-          await outFile.parent.create(recursive: true);
-          await outFile.writeAsBytes(entry.content as List<int>);
-        } else {
-          await Directory(outPath).create(recursive: true);
-        }
-      }
 
       // 递归寻找所有包含 manifest.json 的真实 MOD 根目录
       final modRoots = <Directory>[];
@@ -140,7 +112,9 @@ class ModInstallerService {
           );
         }
       } else {
-        final topEntries = await staging.list().toList();
+        final topEntries = (await staging.list().toList())
+            .where((e) => p.basename(e.path).toLowerCase() != '__macosx')
+            .toList();
         if (topEntries.length == 1 && topEntries.first is Directory) {
           final singleDir = topEntries.first as Directory;
           copiedCount += await _copyDirRecursive(
@@ -160,7 +134,7 @@ class ModInstallerService {
         }
       }
     } finally {
-      if (await staging.exists()) {
+      if (ownsStaging && await staging.exists()) {
         await staging.delete(recursive: true);
       }
     }

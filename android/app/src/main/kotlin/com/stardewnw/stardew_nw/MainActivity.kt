@@ -17,11 +17,23 @@ import androidx.documentfile.provider.DocumentFile
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import net.sf.sevenzipjbinding.ExtractAskMode
+import net.sf.sevenzipjbinding.ExtractOperationResult
+import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.IInArchive
+import net.sf.sevenzipjbinding.ISequentialOutStream
+import net.sf.sevenzipjbinding.PropID
+import net.sf.sevenzipjbinding.SevenZip
+import net.sf.sevenzipjbinding.SevenZipException
+import net.sf.sevenzipjbinding.impl.RandomAccessFileInStream
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -70,7 +82,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(6)
+            .version(7)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -268,6 +280,57 @@ class MainActivity : FlutterActivity() {
                                 runOnUiThread { result.success(count) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("SHIZUKU_PATCH_APPLY_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuInstallFromStagingDir" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val stagingDir = call.argument<String>("stagingDir") ?: ""
+                        val fallbackFolderName = call.argument<String>("fallbackFolderName") ?: "InstalledMod"
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val count = svc.installFromStagingDir(modsDir, stagingDir, fallbackFolderName)
+                                runOnUiThread { result.success(count) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_STAGE_INSTALL_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuApplyPatchFromStagingDir" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val stagingDir = call.argument<String>("stagingDir") ?: ""
+                        val targetModFolder = call.argument<String>("targetModFolder") ?: ""
+                        val mappingsJson = call.argument<String>("mappingsJson") ?: "[]"
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val count = svc.applyPatchFromStagingDir(
+                                    modsDir,
+                                    stagingDir,
+                                    targetModFolder,
+                                    mappingsJson
+                                )
+                                runOnUiThread { result.success(count) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_STAGE_PATCH_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "extractArchiveToDir" -> {
+                        val archivePath = call.argument<String>("archivePath") ?: ""
+                        val outputDir = call.argument<String>("outputDir") ?: ""
+                        ioExecutor.execute {
+                            try {
+                                val count = extractAnyArchiveWith7Zip(archivePath, outputDir)
+                                runOnUiThread { result.success(count) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("EXTRACT_7Z_ERR", e.message ?: e.toString(), null) }
                             }
                         }
                     }
@@ -614,5 +677,112 @@ class MainActivity : FlutterActivity() {
             }
         }
         return extractedFiles
+    }
+
+    /**
+     * 使用 7-Zip-JBinding-4Android 原生引擎在 App 主进程顺序流式解包任意格式压缩包
+     * （完整支持 .rar [含 RAR4 & RAR5]、.7z、.zip、.tar），并严格防 Zip Slip 路径穿越。
+     */
+    private fun extractAnyArchiveWith7Zip(archivePath: String, outputDirPath: String): Int {
+        val archiveFile = File(archivePath)
+        if (!archiveFile.exists()) {
+            throw IllegalStateException("找不到压缩包文件：$archivePath")
+        }
+        val outDir = File(outputDirPath)
+        if (!outDir.exists()) outDir.mkdirs()
+        outDir.setReadable(true, false)
+        outDir.setExecutable(true, false)
+        val canonicalOutDir = outDir.canonicalPath
+
+        var extractedCount = 0
+        var raf: RandomAccessFile? = null
+        var inArchive: IInArchive? = null
+        try {
+            raf = RandomAccessFile(archiveFile, "r")
+            inArchive = SevenZip.openInArchive(null, RandomAccessFileInStream(raf))
+            val archive = inArchive
+                ?: throw IllegalStateException("无法解析该压缩包，可能文件已损坏或带加密密码")
+
+            val callback = object : IArchiveExtractCallback {
+                private var currentStream: OutputStream? = null
+                private var currentFile: File? = null
+                private var failedMsg: String? = null
+
+                override fun setTotal(total: Long) {}
+                override fun setCompleted(complete: Long) {}
+                override fun prepareOperation(extractAskMode: ExtractAskMode?) {}
+
+                override fun getStream(index: Int, extractAskMode: ExtractAskMode?): ISequentialOutStream? {
+                    if (extractAskMode != ExtractAskMode.EXTRACT) return null
+                    val isFolder = archive.getProperty(index, PropID.IS_FOLDER) as? Boolean ?: false
+                    val rawPath = (archive.getProperty(index, PropID.PATH) as? String ?: "")
+                        .replace("\\", "/")
+                        .trimStart('/')
+                    if (rawPath.isEmpty() || rawPath.contains("..")) return null
+
+                    val dst = File(outDir, rawPath)
+                    val canonicalDst = dst.canonicalPath
+                    if (!canonicalDst.startsWith(canonicalOutDir)) return null
+
+                    if (isFolder) {
+                        dst.mkdirs()
+                        dst.setReadable(true, false)
+                        dst.setExecutable(true, false)
+                        return null
+                    }
+                    dst.parentFile?.let { p ->
+                        p.mkdirs()
+                        p.setReadable(true, false)
+                        p.setExecutable(true, false)
+                    }
+                    currentFile = dst
+                    return try {
+                        val fos = FileOutputStream(dst)
+                        currentStream = fos
+                        ISequentialOutStream { data ->
+                            fos.write(data)
+                            data.size
+                        }
+                    } catch (e: Exception) {
+                        throw SevenZipException("创建解压文件失败：${dst.name}", e)
+                    }
+                }
+
+                override fun setOperationResult(extractOperationResult: ExtractOperationResult?) {
+                    try {
+                        currentStream?.close()
+                    } catch (_: Exception) {
+                    } finally {
+                        currentStream = null
+                    }
+                    if (extractOperationResult == ExtractOperationResult.OK) {
+                        currentFile?.setReadable(true, false)
+                        if (currentFile != null) extractedCount++
+                    } else if (extractOperationResult != null && failedMsg == null) {
+                        failedMsg = extractOperationResult.name
+                    }
+                    currentFile = null
+                }
+
+                fun checkErrors() {
+                    if (extractedCount == 0 && failedMsg != null) {
+                        throw IllegalStateException("解压失败（$failedMsg），该压缩包可能已损坏或需要密码")
+                    }
+                }
+            }
+
+            archive.extract(null, false, callback)
+            callback.checkErrors()
+        } finally {
+            try {
+                inArchive?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                raf?.close()
+            } catch (_: Exception) {
+            }
+        }
+        return extractedCount
     }
 }

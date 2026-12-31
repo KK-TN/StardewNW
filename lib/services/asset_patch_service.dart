@@ -128,7 +128,220 @@ class AssetPatchService {
     'i18n',
   };
 
-  /// 第一步：毫秒级预检 `.zip` 压缩包，判断是标准 SMAPI 模组还是纯资源覆盖补丁
+  /// 全格式统一解包到暂存目录：
+  /// 完整支持 `.zip`、`.rar`（含 RAR4 & RAR5）、`.7z`！
+  /// - `.zip` 优先使用纯 Dart ZipDecoder 秒解；
+  /// - `.rar` / `.7z` 或非标准包：Android 走主进程 7-Zip-JBinding 原生引擎，Windows 走系统原生 `tar.exe`（自动兜底本机 7z/UnRAR）。
+  /// 调用方负责在使用完后通过 `stagingDir.delete(recursive: true)` 清理暂存目录。
+  static Future<Directory> extractArchiveToStagingDir(
+    String archivePath,
+  ) async {
+    final file = File(archivePath);
+    if (!await file.exists()) {
+      throw Exception('找不到压缩包文件：$archivePath');
+    }
+
+    // 建在压缩包同级目录下（Android 端保证与下载包同目录，Shizuku 进程 100% 可无障碍读取）
+    final stagingDir = Directory(
+      p.join(
+        file.parent.path,
+        '.stardewnw_unpack_${DateTime.now().millisecondsSinceEpoch}',
+      ),
+    );
+    if (await stagingDir.exists()) {
+      await stagingDir.delete(recursive: true);
+    }
+    await stagingDir.create(recursive: true);
+
+    final lowerPath = archivePath.toLowerCase();
+    bool extracted = false;
+    String? lastError;
+
+    // 1. 若后缀为 .zip，优先用纯 Dart ZipDecoder 解包（速度最快、零外部依赖）
+    if (lowerPath.endsWith('.zip')) {
+      try {
+        final count = await _extractZipWithDart(file, stagingDir);
+        if (count > 0) extracted = true;
+      } catch (e) {
+        lastError = e.toString();
+      }
+    }
+
+    // 2. .rar / .7z / 或 Dart ZipDecoder 失败（例如伪装 .zip 实际为 rar）：走双端全格式原生引擎
+    if (!extracted) {
+      if (Platform.isAndroid) {
+        try {
+          final count = await AndroidStorageService.extractArchiveToDir(
+            archivePath: archivePath,
+            outputDir: stagingDir.path,
+          );
+          if (count > 0) extracted = true;
+        } catch (e) {
+          lastError = e.toString();
+        }
+      } else if (Platform.isWindows) {
+        final winRes = await _extractOnWindowsWithSystemTools(
+          archivePath: archivePath,
+          outputDir: stagingDir.path,
+        );
+        if (winRes.success) {
+          extracted = true;
+        } else {
+          lastError = winRes.error;
+        }
+      }
+    }
+
+    // 3. 核验是否真的解压出了有效文件（绝不静默返回 0 个文件误导用户）
+    final fileCount = await _countFilesRecursive(stagingDir);
+    if (!extracted || fileCount == 0) {
+      try {
+        if (await stagingDir.exists()) {
+          await stagingDir.delete(recursive: true);
+        }
+      } catch (_) {}
+      final ext = p.extension(archivePath).toLowerCase();
+      final detail = (lastError != null && lastError.isNotEmpty)
+          ? '\n原因：$lastError'
+          : '';
+      throw Exception(
+        '无法解压该压缩包（${ext.isEmpty ? '未知格式' : ext}），请确认文件未损坏或未加密。$detail',
+      );
+    }
+
+    return stagingDir;
+  }
+
+  static Future<int> _extractZipWithDart(File zipFile, Directory outDir) async {
+    final bytes = await zipFile.readAsBytes();
+    final archive = ZipDecoder().decodeBytes(bytes);
+    if (archive.isEmpty) return 0;
+
+    final canonicalOut = p.canonicalize(outDir.path);
+    int count = 0;
+    for (final entry in archive) {
+      final clean =
+          entry.name.replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '');
+      if (clean.isEmpty || clean.contains('..')) continue;
+      final outPath = p.canonicalize(p.join(canonicalOut, clean));
+      if (!p.isWithin(canonicalOut, outPath) && outPath != canonicalOut) {
+        continue;
+      }
+      if (entry.isFile) {
+        final outFile = File(outPath);
+        await outFile.parent.create(recursive: true);
+        await outFile.writeAsBytes(entry.content as List<int>, flush: true);
+        count++;
+      } else {
+        await Directory(outPath).create(recursive: true);
+      }
+    }
+    return count;
+  }
+
+  static Future<({bool success, String? error})>
+      _extractOnWindowsWithSystemTools({
+    required String archivePath,
+    required String outputDir,
+  }) async {
+    String? lastErr;
+
+    // 优先 1：Windows 10/11 原生 tar.exe（bsdtar/libarchive 3.8+ 原生支持 .rar[含RAR5]、.7z、.zip）
+    try {
+      final r = await Process.run(
+        'tar.exe',
+        ['-xf', archivePath, '-C', outputDir],
+      );
+      if (r.exitCode == 0 && await _countFilesRecursive(Directory(outputDir)) > 0) {
+        return (success: true, error: null);
+      }
+      lastErr = (r.stderr ?? r.stdout).toString().trim();
+    } catch (e) {
+      lastErr = e.toString();
+    }
+
+    // 优先 2：本机常见 7-Zip 安装路径兜底
+    const sevenZipPaths = [
+      r'C:\Program Files\7-Zip\7z.exe',
+      r'C:\Program Files (x86)\7-Zip\7z.exe',
+      '7z.exe',
+    ];
+    for (final exe in sevenZipPaths) {
+      if (exe.contains(r'\') && !File(exe).existsSync()) continue;
+      try {
+        final r = await Process.run(
+          exe,
+          ['x', archivePath, '-o$outputDir', '-y'],
+        );
+        if (r.exitCode == 0 &&
+            await _countFilesRecursive(Directory(outputDir)) > 0) {
+          return (success: true, error: null);
+        }
+      } catch (_) {}
+    }
+
+    // 优先 3：本机常见 WinRAR / UnRAR 路径兜底
+    const unrarPaths = [
+      r'C:\Program Files\WinRAR\UnRAR.exe',
+      r'C:\Program Files (x86)\WinRAR\UnRAR.exe',
+      'unrar.exe',
+    ];
+    for (final exe in unrarPaths) {
+      if (exe.contains(r'\') && !File(exe).existsSync()) continue;
+      try {
+        final r = await Process.run(
+          exe,
+          ['x', '-o+', '-y', archivePath, '$outputDir\\'],
+        );
+        if (r.exitCode == 0 &&
+            await _countFilesRecursive(Directory(outputDir)) > 0) {
+          return (success: true, error: null);
+        }
+      } catch (_) {}
+    }
+
+    return (
+      success: false,
+      error: lastErr.isNotEmpty
+          ? lastErr
+          : '当前 Windows 系统的 tar.exe 暂不支持该格式，建议安装 7-Zip 或升级 Windows 后重试',
+    );
+  }
+
+  static Future<int> _countFilesRecursive(Directory dir) async {
+    if (!await dir.exists()) return 0;
+    int count = 0;
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is File) count++;
+    }
+    return count;
+  }
+
+  /// 对已解包好的暂存目录执行结构预检（完全格式无关：.zip / .rar / .7z 通用！）
+  static Future<ZipPatchInspection> inspectStagingDir(
+    Directory stagingDir,
+  ) async {
+    if (!await stagingDir.exists()) {
+      return const ZipPatchInspection(
+        isAssetPatch: false,
+        hasManifest: false,
+        patchEntries: [],
+      );
+    }
+    final rawFiles = <({String path, int size})>[];
+    await for (final entity
+        in stagingDir.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final rel = p
+          .relative(entity.path, from: stagingDir.path)
+          .replaceAll('\\', '/');
+      final size = await entity.length();
+      rawFiles.add((path: rel, size: size));
+    }
+    return inspectArchiveEntries(rawFiles);
+  }
+
+  /// 第一步（保留向后兼容）：毫秒级预检 `.zip` 压缩包，判断是标准 SMAPI 模组还是纯资源覆盖补丁
   static Future<ZipPatchInspection> inspectZipArchive(String zipPath) async {
     final file = File(zipPath);
     if (!await file.exists()) {
@@ -404,7 +617,56 @@ class AssetPatchService {
     return candidates;
   }
 
-  /// 第三步：执行精确覆盖替换（Windows 直接覆写目标 MOD 文件；Android 走 Shizuku 免 Root 穿透覆写）
+  /// 第三步（推荐统一入口）：从已解包好的暂存目录执行精准覆盖替换（通吃 .zip / .rar / .7z）
+  static Future<int> applyPatchFromStagingDir({
+    required String modsDir,
+    required Directory stagingDir,
+    required String targetModFolder,
+    required List<PatchFileMapping> mappings,
+    bool useAndroidShizuku = false,
+  }) async {
+    if (mappings.isEmpty) return 0;
+
+    if (Platform.isAndroid && useAndroidShizuku) {
+      return AndroidStorageService.shizukuApplyPatchFromStagingDir(
+        modsDir: modsDir,
+        stagingDir: stagingDir.path,
+        targetModFolder: targetModFolder,
+        mappings: mappings.map((m) => m.toJson()).toList(),
+      );
+    }
+
+    final modRoot = Directory(p.join(modsDir, targetModFolder));
+    if (!await modRoot.exists()) {
+      throw Exception('目标 MOD 目录不存在：${modRoot.path}');
+    }
+    final canonicalRoot = p.canonicalize(modRoot.path);
+    final canonicalStaging = p.canonicalize(stagingDir.path);
+    int replacedCount = 0;
+
+    for (final mapping in mappings) {
+      final srcRel = mapping.zipEntryPath
+          .replaceAll('\\', '/')
+          .replaceFirst(RegExp(r'^/+'), '');
+      final srcPath = p.canonicalize(p.join(canonicalStaging, srcRel));
+      if (!p.isWithin(canonicalStaging, srcPath)) continue;
+      final srcFile = File(srcPath);
+      if (!await srcFile.exists()) continue;
+
+      final outPath = p.canonicalize(
+        p.join(canonicalRoot, mapping.targetRelPath),
+      );
+      if (!p.isWithin(canonicalRoot, outPath)) continue;
+
+      final outFile = File(outPath);
+      await outFile.parent.create(recursive: true);
+      await srcFile.copy(outFile.path);
+      replacedCount++;
+    }
+    return replacedCount;
+  }
+
+  /// 第三步（兼容旧接口）：直接从 `.zip` 执行精确覆盖替换
   static Future<int> applyPatchToTargetMod({
     required String modsDir,
     required String zipPath,

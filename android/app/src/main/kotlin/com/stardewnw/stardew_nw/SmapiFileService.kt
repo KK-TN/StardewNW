@@ -309,6 +309,120 @@ class SmapiFileService : ISmapiFileService.Stub {
         return replacedCount
     }
 
+    override fun installFromStagingDir(
+        modsDirPath: String?,
+        stagingDirPath: String?,
+        fallbackFolderName: String?
+    ): Int {
+        if (modsDirPath.isNullOrBlank() || stagingDirPath.isNullOrBlank()) return -1
+        val baseModsDir = File(modsDirPath)
+        if (!baseModsDir.exists()) baseModsDir.mkdirs()
+        val stagingDir = File(stagingDirPath)
+        if (!stagingDir.exists() || !stagingDir.isDirectory) return -2
+
+        val canonicalStaging = stagingDir.canonicalPath
+        val modRoots = mutableListOf<File>()
+        collectModRoots(stagingDir, modRoots)
+
+        val safeFallback = (fallbackFolderName ?: "InstalledMod")
+            .replace(Regex("[<>:\"/\\\\|?*]"), "_")
+            .ifBlank { "InstalledMod" }
+
+        var copiedFileCount = 0
+        if (modRoots.isNotEmpty()) {
+            for (modDir in modRoots) {
+                val destFolderName = if (modDir.canonicalPath == canonicalStaging) {
+                    safeFallback
+                } else {
+                    modDir.name
+                }
+                copiedFileCount += copyDirRecursive(modDir, File(baseModsDir, destFolderName))
+            }
+        } else {
+            val topEntries = (stagingDir.listFiles() ?: emptyArray())
+                .filter { !it.name.equals("__MACOSX", ignoreCase = true) }
+            if (topEntries.size == 1 && topEntries[0].isDirectory) {
+                copiedFileCount += copyDirRecursive(
+                    topEntries[0],
+                    File(baseModsDir, topEntries[0].name)
+                )
+            } else {
+                copiedFileCount += copyDirRecursive(
+                    stagingDir,
+                    File(baseModsDir, safeFallback)
+                )
+            }
+        }
+
+        if (copiedFileCount > 0) {
+            fixPermissionsRecursive(baseModsDir)
+            try {
+                val safePath = baseModsDir.absolutePath.replace("\"", "\\\"")
+                val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+        }
+        return copiedFileCount
+    }
+
+    override fun applyPatchFromStagingDir(
+        modsDirPath: String?,
+        stagingDirPath: String?,
+        targetModFolder: String?,
+        mappingsJson: String?
+    ): Int {
+        if (modsDirPath.isNullOrBlank() || stagingDirPath.isNullOrBlank() || targetModFolder.isNullOrBlank()) {
+            return -1
+        }
+        val baseModsDir = File(modsDirPath)
+        val targetModDir = File(baseModsDir, targetModFolder)
+        if (!targetModDir.exists() || !targetModDir.isDirectory) return -2
+        val stagingDir = File(stagingDirPath)
+        if (!stagingDir.exists() || !stagingDir.isDirectory) return -3
+
+        val canonicalMods = baseModsDir.canonicalPath
+        val canonicalTargetRoot = targetModDir.canonicalPath
+        val canonicalStaging = stagingDir.canonicalPath
+        if (!canonicalTargetRoot.startsWith(canonicalMods)) return -4
+
+        var replacedCount = 0
+        try {
+            val arr = JSONArray(mappingsJson ?: "[]")
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val srcRel = item.optString("zipEntry").replace("\\", "/").trimStart('/')
+                val dstRel = item.optString("targetRelPath").replace("\\", "/").trimStart('/')
+                if (srcRel.isEmpty() || dstRel.isEmpty() || srcRel.contains("..") || dstRel.contains("..")) {
+                    continue
+                }
+                val srcFile = File(stagingDir, srcRel)
+                val dstFile = File(targetModDir, dstRel)
+                if (!srcFile.exists() || !srcFile.isFile) continue
+                if (!srcFile.canonicalPath.startsWith(canonicalStaging)) continue
+                if (!dstFile.canonicalPath.startsWith(canonicalTargetRoot)) continue
+                dstFile.parentFile?.mkdirs()
+                srcFile.copyTo(dstFile, overwrite = true)
+                dstFile.setReadable(true, false)
+                dstFile.setWritable(true, false)
+                replacedCount++
+            }
+        } catch (_: Exception) {
+            return -5
+        }
+
+        if (replacedCount > 0) {
+            fixPermissionsRecursive(targetModDir)
+            try {
+                val safePath = targetModDir.absolutePath.replace("\"", "\\\"")
+                val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+        }
+        return replacedCount
+    }
+
     private fun collectMatchingRelPaths(
         modRoot: File,
         current: File,
