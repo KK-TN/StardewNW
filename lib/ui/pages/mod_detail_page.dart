@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../models/mod_models.dart';
 import '../../services/download_manager_service.dart';
+import '../../services/installed_mod_matcher.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
@@ -55,13 +56,21 @@ class _ModDetailPageState extends State<ModDetailPage> {
   final Map<int, BbcodeBlock> _zhBlocks = {};
   List<String> _descImages = [];
 
-  // 头部与文件列表译文缓存
+  // 头部、前置与文件列表译文缓存
   String? _zhTitle;
   String? _zhSummary;
   List<String> _zhHighlights = [];
   final Map<int, String> _zhFileNames = {};
   final Map<int, String> _zhFileDescs = {};
+  final Map<String, String> _zhReqNames = {};
   final Set<int> _preparingFileIds = {};
+
+  // 本地已安装模组扫描快照（用于标注前置是否已安装，避免重复安装）
+  LocalInstalledScanResult _localScan = const LocalInstalledScanResult(
+    mods: [],
+    smapiDetected: false,
+    scannedDirectory: false,
+  );
 
   bool _showOriginalLongText = false;
   bool _translatingLongText = false;
@@ -73,13 +82,24 @@ class _ModDetailPageState extends State<ModDetailPage> {
     super.initState();
     _mod = widget.initialMod;
     widget.downloadManager.addListener(_onDownloadChanged);
+    widget.settingsService.addListener(_onDownloadChanged);
     _loadAll();
+    _refreshLocalInstalledScan();
   }
 
   @override
   void dispose() {
     widget.downloadManager.removeListener(_onDownloadChanged);
+    widget.settingsService.removeListener(_onDownloadChanged);
     super.dispose();
+  }
+
+  Future<void> _refreshLocalInstalledScan() async {
+    final scan =
+        await InstalledModMatcher.scanLocalMods(widget.settingsService);
+    if (mounted) {
+      setState(() => _localScan = scan);
+    }
   }
 
   void _onDownloadChanged() {
@@ -160,6 +180,19 @@ class _ModDetailPageState extends State<ModDetailPage> {
       if (h.isNotEmpty) _zhHighlights = h;
     });
     widget.settingsService.recordModVisit(mod, zhTitle: _zhTitle);
+
+    // 1.5 并发翻译前置 MOD 名称（便于中文玩家快速分辨前置，同时保留英文原名）
+    if (mod.requirements.isNotEmpty) {
+      Future.wait(
+        mod.requirements.map((req) async {
+          if (req.modName.trim().isEmpty) return;
+          final zh = await widget.translationService.translateToZh(req.modName);
+          if (mounted && zh.isNotEmpty && zh != req.modName) {
+            setState(() => _zhReqNames[req.modName] = zh);
+          }
+        }),
+      );
+    }
 
     // 2. 并发翻译主文件列表的名称和说明（让文件下载页直接呈现清晰中文）
     final visibleFiles = files
@@ -850,106 +883,308 @@ class _ModDetailPageState extends State<ModDetailPage> {
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.account_tree_outlined,
-                              color: theme.colorScheme.secondary, size: 17),
-                          const SizedBox(width: 6),
-                          const Text(
-                            '必装前置 MOD（点击直达）',
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      if (mod.requirements.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 14),
-                          child: Text(
-                            '该 MOD 无需额外前置依赖，或仅需基础 SMAPI 框架。',
-                            style: TextStyle(fontSize: 12.5),
-                          ),
-                        )
-                      else
-                        ...mod.requirements.map((req) {
-                          final canJumpInternal =
-                              !req.externalRequirement && req.modId != null;
-                          return ListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(
-                              canJumpInternal
-                                  ? Icons.extension_rounded
-                                  : Icons.public_rounded,
-                              size: 18,
-                              color: theme.colorScheme.primary,
-                            ),
-                            title: Text(
-                              req.modName,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: req.notes.isNotEmpty
-                                ? Text(
-                                    req.notes,
-                                    maxLines: 2,
-                                    style: const TextStyle(fontSize: 11.5),
-                                  )
-                                : null,
-                            trailing: FilledButton.tonal(
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                              ),
-                              onPressed: () {
-                                if (canJumpInternal) {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute(
-                                      builder: (_) => ModDetailPage(
-                                        modId: req.modId!,
-                                        settingsService: widget.settingsService,
-                                        apiService: widget.apiService,
-                                        compatService: widget.compatService,
-                                        translationService:
-                                            widget.translationService,
-                                        installerService:
-                                            widget.installerService,
-                                        downloadManager: widget.downloadManager,
-                                      ),
-                                    ),
-                                  );
-                                } else if (req.url.isNotEmpty) {
-                                  launchUrl(
-                                    Uri.parse(req.url),
-                                    mode: LaunchMode.externalApplication,
-                                  );
-                                }
-                              },
-                              child: Text(
-                                canJumpInternal ? '查看' : '外链',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ),
-                          );
-                        }),
-                    ],
-                  ),
+                  child: _buildRequirementsSection(context, theme, mod),
                 ),
               ),
             ],
           ],
         ),
       ),
+    );
+  }
+
+  /// 渲染前置依赖区块：自动比对本地 Mods 目录与安装记录，清晰标明已安装/已禁用/未安装并附中文对照
+  Widget _buildRequirementsSection(
+    BuildContext context,
+    ThemeData theme,
+    NexusMod mod,
+  ) {
+    final installedDownloadIds = widget.settingsService.downloads
+        .where((d) => d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
+
+    final matchResults = mod.requirements
+        .map(
+          (req) => InstalledModMatcher.matchRequirement(
+            req: req,
+            localScan: _localScan,
+            installedDownloadModIds: installedDownloadIds,
+          ),
+        )
+        .toList();
+
+    final installedCount =
+        matchResults.where((r) => r.state.isInstalled).length;
+    final totalCount = mod.requirements.length;
+    final allReady = totalCount > 0 && installedCount == totalCount;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.account_tree_outlined,
+              color: theme.colorScheme.secondary,
+              size: 17,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                totalCount > 0
+                    ? '必装前置 MOD（已装 $installedCount/$totalCount）'
+                    : '必装前置 MOD',
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (allReady)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1B8A5A).withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Text(
+                  '前置已齐全',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF1B8A5A),
+                  ),
+                ),
+              )
+            else if (totalCount > 0)
+              IconButton(
+                tooltip: '重新检测本地已装前置',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                onPressed: _refreshLocalInstalledScan,
+              ),
+          ],
+        ),
+        if (totalCount > 0 && !_localScan.scannedDirectory)
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 2),
+            child: Text(
+              '提示：当前仅参考下载记录；在「本地模组」连接目录/Shizuku 后可自动精确核对全部本地前置。',
+              style: TextStyle(
+                fontSize: 11,
+                color: theme.colorScheme.outline,
+              ),
+            ),
+          ),
+        const SizedBox(height: 6),
+        if (mod.requirements.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 14),
+            child: Text(
+              '该 MOD 无需额外前置依赖，或仅需基础 SMAPI 框架。',
+              style: TextStyle(fontSize: 12.5),
+            ),
+          )
+        else
+          ...List.generate(mod.requirements.length, (i) {
+            final req = mod.requirements[i];
+            final match = matchResults[i];
+            final canJumpInternal =
+                !req.externalRequirement && req.modId != null;
+            final zhName = widget.settingsService.settings.autoTranslate
+                ? _zhReqNames[req.modName]
+                : null;
+            final hasZh = zhName != null && zhName != req.modName;
+
+            final Color badgeColor;
+            final IconData leadingIcon;
+            switch (match.state) {
+              case RequirementInstallState.installed:
+              case RequirementInstallState.smapiReady:
+                badgeColor = const Color(0xFF1B8A5A);
+                leadingIcon = Icons.check_circle_rounded;
+                break;
+              case RequirementInstallState.installedDisabled:
+                badgeColor = const Color(0xFFD97706);
+                leadingIcon = Icons.pause_circle_filled_rounded;
+                break;
+              case RequirementInstallState.notInstalled:
+                badgeColor = theme.colorScheme.outline;
+                leadingIcon = canJumpInternal
+                    ? Icons.extension_rounded
+                    : Icons.public_rounded;
+                break;
+            }
+
+            final subtitleParts = <String>[];
+            if (hasZh) subtitleParts.add(req.modName);
+            if (match.installedVersion != null) {
+              subtitleParts.add('本地 v${match.installedVersion}');
+            } else if (match.sourceHint != null && match.state.isInstalled) {
+              subtitleParts.add(match.sourceHint!);
+            }
+            if (req.notes.isNotEmpty) {
+              subtitleParts.add('要求: ${req.notes}');
+            }
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+              decoration: BoxDecoration(
+                color: match.state.isInstalled
+                    ? badgeColor.withValues(alpha: 0.06)
+                    : theme.colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: match.state.isInstalled
+                      ? badgeColor.withValues(alpha: 0.28)
+                      : theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    leadingIcon,
+                    size: 19,
+                    color: match.state.isInstalled
+                        ? badgeColor
+                        : theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 3,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              hasZh ? zhName : req.modName,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: badgeColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                match.state.label,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: badgeColor,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (subtitleParts.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitleParts.join(' · '),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  match.state.isInstalled
+                      ? OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: () async {
+                            if (canJumpInternal) {
+                              await Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => ModDetailPage(
+                                    modId: req.modId!,
+                                    settingsService: widget.settingsService,
+                                    apiService: widget.apiService,
+                                    compatService: widget.compatService,
+                                    translationService:
+                                        widget.translationService,
+                                    installerService: widget.installerService,
+                                    downloadManager: widget.downloadManager,
+                                  ),
+                                ),
+                              );
+                              _refreshLocalInstalledScan();
+                            } else if (req.url.isNotEmpty) {
+                              launchUrl(
+                                Uri.parse(req.url),
+                                mode: LaunchMode.externalApplication,
+                              );
+                            }
+                          },
+                          child: Text(
+                            canJumpInternal ? '查看' : '外链',
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        )
+                      : FilledButton.tonal(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: () async {
+                            if (canJumpInternal) {
+                              await Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => ModDetailPage(
+                                    modId: req.modId!,
+                                    settingsService: widget.settingsService,
+                                    apiService: widget.apiService,
+                                    compatService: widget.compatService,
+                                    translationService:
+                                        widget.translationService,
+                                    installerService: widget.installerService,
+                                    downloadManager: widget.downloadManager,
+                                  ),
+                                ),
+                              );
+                              _refreshLocalInstalledScan();
+                            } else if (req.url.isNotEmpty) {
+                              launchUrl(
+                                Uri.parse(req.url),
+                                mode: LaunchMode.externalApplication,
+                              );
+                            }
+                          },
+                          child: Text(
+                            canJumpInternal ? '去安装' : '外链',
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                ],
+              ),
+            );
+          }),
+      ],
     );
   }
 

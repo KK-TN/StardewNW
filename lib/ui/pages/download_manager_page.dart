@@ -212,18 +212,27 @@ class DownloadManagerPage extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        rec.modName,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 15,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: onOpenModDetail != null && rec.modId > 0
+                            ? () => onOpenModDetail!(rec.modId)
+                            : null,
+                        child: Text(
+                          rec.modName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 15,
+                          ),
                         ),
                       ),
                     ),
+                    const SizedBox(width: 6),
                     if (!hasLocalZip)
                       Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
+                          horizontal: 7,
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
@@ -234,7 +243,7 @@ class DownloadManagerPage extends StatelessWidget {
                           '云端记录',
                           style: TextStyle(
                             color: Colors.blue,
-                            fontSize: 11,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
@@ -242,7 +251,7 @@ class DownloadManagerPage extends StatelessWidget {
                     else if (rec.installed)
                       Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
+                          horizontal: 7,
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
@@ -253,11 +262,54 @@ class DownloadManagerPage extends StatelessWidget {
                           '已安装',
                           style: TextStyle(
                             color: Colors.green,
-                            fontSize: 11,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
+                    if (onOpenModDetail != null && rec.modId > 0) ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () => onOpenModDetail!(rec.modId),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .primaryContainer
+                                .withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '原 MOD',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onPrimaryContainer,
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(
+                                Icons.open_in_new_rounded,
+                                size: 11,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onPrimaryContainer,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 4),

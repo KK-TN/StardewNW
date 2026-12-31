@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stardew_nw/models/mod_models.dart';
 import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
+import 'package:stardew_nw/services/installed_mod_matcher.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
@@ -364,6 +365,121 @@ Fixed a crash in 1.6.
       await svc.markAllRead();
       expect(svc.unreadCount, 0);
       expect(svc.hasUnread, isFalse);
+    });
+  });
+
+  group('InstalledModMatcher 前置依赖已安装状态精准匹配测试', () {
+    test('能按 Nexus ID、归一化名称(去括号简称)、已禁用态、SMAPI框架与下载记录准确识别', () {
+      const scan = LocalInstalledScanResult(
+        scannedDirectory: true,
+        smapiDetected: true,
+        mods: [
+          InstalledModSnapshot(
+            folderName: 'ContentPatcher',
+            name: 'Content Patcher',
+            version: '2.9.0',
+            nexusId: 1915,
+            enabled: true,
+          ),
+          InstalledModSnapshot(
+            folderName: 'GenericModConfigMenu',
+            name: 'Generic Mod Config Menu',
+            version: '1.16.0',
+            nexusId: 0, // 故意无 ID，测试名称模糊去括号匹配
+            enabled: true,
+          ),
+          InstalledModSnapshot(
+            folderName: '.SpaceCore',
+            name: 'SpaceCore',
+            version: '1.25.0',
+            nexusId: 1348,
+            enabled: false,
+          ),
+        ],
+      );
+
+      // 1. 精确 ID 命中 -> 已安装 + 版本号
+      final cp = InstalledModMatcher.matchRequirement(
+        req: const ModRequirement(
+          modId: 1915,
+          modName: 'Content Patcher',
+          notes: '2.0.0',
+          url: '',
+          externalRequirement: false,
+        ),
+        localScan: scan,
+        installedDownloadModIds: const {},
+      );
+      expect(cp.state, RequirementInstallState.installed);
+      expect(cp.installedVersion, '2.9.0');
+
+      // 2. 无 ID 时按名称去 (GMCM) 括号精准命中 -> 已安装
+      final gmcm = InstalledModMatcher.matchRequirement(
+        req: const ModRequirement(
+          modId: 5098,
+          modName: 'Generic Mod Config Menu (GMCM)',
+          notes: '',
+          url: '',
+          externalRequirement: false,
+        ),
+        localScan: scan,
+        installedDownloadModIds: const {},
+      );
+      expect(gmcm.state, RequirementInstallState.installed);
+      expect(gmcm.installedVersion, '1.16.0');
+
+      // 3. 本地存在但被禁用（文件夹带点） -> 已装(已禁用)
+      final sc = InstalledModMatcher.matchRequirement(
+        req: const ModRequirement(
+          modId: 1348,
+          modName: 'SpaceCore',
+          notes: '',
+          url: '',
+          externalRequirement: false,
+        ),
+        localScan: scan,
+        installedDownloadModIds: const {},
+      );
+      expect(sc.state, RequirementInstallState.installedDisabled);
+
+      // 4. SMAPI 主框架 -> 已安装(启动器)
+      final smapi = InstalledModMatcher.matchRequirement(
+        req: const ModRequirement(
+          modId: 2400,
+          modName: 'SMAPI - Stardew Modding API',
+          notes: '4.0.0',
+          url: '',
+          externalRequirement: false,
+        ),
+        localScan: scan,
+        installedDownloadModIds: const {},
+      );
+      expect(smapi.state, RequirementInstallState.smapiReady);
+
+      // 5. 未装且无下载记录 -> 未安装；有下载记录 -> 兜底已安装
+      const cbfReq = ModRequirement(
+        modId: 21588,
+        modName: 'The Return Of Custom Backpack Framework',
+        notes: '1.0.0',
+        url: '',
+        externalRequirement: false,
+      );
+      expect(
+        InstalledModMatcher.matchRequirement(
+          req: cbfReq,
+          localScan: scan,
+          installedDownloadModIds: const {},
+        ).state,
+        RequirementInstallState.notInstalled,
+      );
+      expect(
+        InstalledModMatcher.matchRequirement(
+          req: cbfReq,
+          localScan: scan,
+          installedDownloadModIds: const {21588},
+        ).state,
+        RequirementInstallState.installed,
+      );
     });
   });
 }
