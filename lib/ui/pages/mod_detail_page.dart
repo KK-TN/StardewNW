@@ -1,0 +1,1214 @@
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:intl/intl.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../../models/mod_models.dart';
+import '../../services/download_manager_service.dart';
+import '../../services/mod_installer_service.dart';
+import '../../services/nexus_api_service.dart';
+import '../../services/settings_service.dart';
+import '../../services/smapi_compat_service.dart';
+import '../../services/translation_service.dart';
+import '../../utils/bbcode_parser.dart';
+import '../theme/stardew_theme.dart';
+import '../widgets/compat_badge.dart';
+import 'download_manager_page.dart';
+import 'nexus_webview_page.dart';
+
+/// MOD 详情页：结构化折叠排版 + 并发防乱翻中文翻译 + 文件下载全中文化 + 前置一键跳转
+class ModDetailPage extends StatefulWidget {
+  const ModDetailPage({
+    super.key,
+    required this.modId,
+    this.initialMod,
+    required this.settingsService,
+    required this.apiService,
+    required this.compatService,
+    required this.translationService,
+    required this.installerService,
+    required this.downloadManager,
+  });
+
+  final int modId;
+  final NexusMod? initialMod;
+  final SettingsService settingsService;
+  final NexusApiService apiService;
+  final SmapiCompatService compatService;
+  final TranslationService translationService;
+  final ModInstallerService installerService;
+  final DownloadManagerService downloadManager;
+
+  @override
+  State<ModDetailPage> createState() => _ModDetailPageState();
+}
+
+class _ModDetailPageState extends State<ModDetailPage> {
+  NexusMod? _mod;
+  List<ModFile> _files = [];
+  bool _loading = true;
+  String? _errorMsg;
+
+  // 结构化描述区块（原文 + 译文映射）
+  List<BbcodeBlock> _rawBlocks = [];
+  final Map<int, BbcodeBlock> _zhBlocks = {};
+  List<String> _descImages = [];
+
+  // 头部与文件列表译文缓存
+  String? _zhTitle;
+  String? _zhSummary;
+  List<String> _zhHighlights = [];
+  final Map<int, String> _zhFileNames = {};
+  final Map<int, String> _zhFileDescs = {};
+  final Set<int> _preparingFileIds = {};
+
+  bool _showOriginalLongText = false;
+  bool _translatingLongText = false;
+  bool _showOldFiles = false;
+  int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖
+
+  @override
+  void initState() {
+    super.initState();
+    _mod = widget.initialMod;
+    widget.downloadManager.addListener(_onDownloadChanged);
+    _loadAll();
+  }
+
+  @override
+  void dispose() {
+    widget.downloadManager.removeListener(_onDownloadChanged);
+    super.dispose();
+  }
+
+  void _onDownloadChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadAll() async {
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
+    try {
+      final results = await Future.wait([
+        widget.apiService.fetchModDetail(widget.modId),
+        widget.apiService.fetchModFiles(widget.modId),
+      ]);
+      final detail = results[0] as NexusMod?;
+      final files = results[1] as List<ModFile>;
+
+      if (!mounted) return;
+      if (detail == null) {
+        setState(() {
+          _errorMsg = '未找到编号为 #${widget.modId} 的星露谷 MOD，请检查编号是否正确。';
+          _loading = false;
+        });
+        return;
+      }
+
+      final blocks = BbcodeParser.parseToBlocks(detail.description);
+      final images = BbcodeParser.extractImages(detail.description);
+      final rawHighlights =
+          BbcodeParser.extractKeyHighlights(detail.summary, detail.description);
+
+      setState(() {
+        _mod = detail;
+        _files = files;
+        _rawBlocks = blocks;
+        _descImages = images;
+        _zhHighlights = rawHighlights;
+        _loading = false;
+      });
+
+      widget.settingsService.recordModVisit(detail);
+
+      if (widget.settingsService.settings.autoTranslate) {
+        _runAutoTranslations(detail, rawHighlights, blocks, files);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMsg = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  /// 并发执行标题/简报、结构化区块（跳过代码块）、以及文件列表名称与说明翻译
+  Future<void> _runAutoTranslations(
+    NexusMod mod,
+    List<String> rawHighlights,
+    List<BbcodeBlock> blocks,
+    List<ModFile> files,
+  ) async {
+    // 1. 优先并发翻译标题、一句话简介与要点
+    final titleFuture = widget.translationService.translateToZh(mod.name);
+    final summaryFuture = widget.translationService.translateToZh(mod.summary);
+    final highlightsFuture = rawHighlights.isEmpty
+        ? Future.value(<String>[])
+        : widget.translationService.translateBatchToZh(rawHighlights);
+
+    final quick =
+        await Future.wait([titleFuture, summaryFuture, highlightsFuture]);
+    if (!mounted) return;
+    setState(() {
+      _zhTitle = quick[0] as String;
+      _zhSummary = quick[1] as String;
+      final h = quick[2] as List<String>;
+      if (h.isNotEmpty) _zhHighlights = h;
+    });
+    widget.settingsService.recordModVisit(mod, zhTitle: _zhTitle);
+
+    // 2. 并发翻译主文件列表的名称和说明（让文件下载页直接呈现清晰中文）
+    final visibleFiles = files
+        .where((f) => f.category.toUpperCase() != 'OLD_VERSION')
+        .take(16)
+        .toList();
+    if (visibleFiles.isNotEmpty) {
+      Future.wait(
+        visibleFiles.map((f) async {
+          final cleanDesc = BbcodeParser.toReadableText(f.description);
+          final res = await Future.wait([
+            widget.translationService.translateToZh(f.name),
+            cleanDesc.isNotEmpty
+                ? widget.translationService.translateToZh(cleanDesc)
+                : Future.value(''),
+          ]);
+          if (mounted) {
+            setState(() {
+              _zhFileNames[f.fileId] = res[0];
+              if (res[1].isNotEmpty) _zhFileDescs[f.fileId] = res[1];
+            });
+          }
+        }),
+      );
+    }
+
+    // 3. 并发按区块翻译详情长文（代码块原样保留不送机翻，折叠块保留独立展开结构）
+    if (blocks.isNotEmpty) {
+      setState(() => _translatingLongText = true);
+      await Future.wait(
+        List.generate(blocks.length, (i) async {
+          final b = blocks[i];
+          if (b.type == BbcodeBlockType.code) {
+            _zhBlocks[i] = b;
+            return;
+          }
+          if (b.type == BbcodeBlockType.spoiler) {
+            final res = await Future.wait([
+              b.title != null
+                  ? widget.translationService.translateToZh(b.title!)
+                  : Future.value('折叠内容（点击展开）'),
+              widget.translationService.translateToZh(b.content),
+            ]);
+            _zhBlocks[i] = BbcodeBlock(
+              type: BbcodeBlockType.spoiler,
+              title: res[0],
+              content: res[1],
+            );
+            return;
+          }
+          if (b.type == BbcodeBlockType.bulletList) {
+            final zhItems =
+                await widget.translationService.translateBatchToZh(b.items);
+            _zhBlocks[i] = BbcodeBlock(
+              type: BbcodeBlockType.bulletList,
+              content: zhItems.join('\n'),
+              items: zhItems,
+            );
+            return;
+          }
+          final zhText = await widget.translationService.translateToZh(b.content);
+          _zhBlocks[i] = BbcodeBlock(type: b.type, content: zhText);
+        }),
+      );
+      if (mounted) {
+        setState(() => _translatingLongText = false);
+      }
+    }
+  }
+
+  void _openDownloadManager() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DownloadManagerPage(
+          downloadManager: widget.downloadManager,
+          settingsService: widget.settingsService,
+          installerService: widget.installerService,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleDownload(ModFile file) async {
+    final mod = _mod;
+    if (mod == null) return;
+    final settings = widget.settingsService.settings;
+    final displayTitle = _zhTitle ?? mod.name;
+
+    // 1. Premium 会员模式：直接走 API 直链进入后台队列
+    if (settings.isPremiumAccount && settings.nexusApiKey.isNotEmpty) {
+      try {
+        widget.downloadManager
+            .enqueuePremiumDownload(
+          mod: mod,
+          file: file,
+          displayModName: displayTitle,
+        )
+            .catchError((e) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(e.toString())),
+          );
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已开始高速下载：${_zhFileNames[file.fileId] ?? file.name}'),
+            action: SnackBarAction(
+              label: '查看进度',
+              onPressed: _openDownloadManager,
+            ),
+          ),
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString())),
+        );
+      }
+      return;
+    }
+
+    // 2. 移动端：通过 Overlay 真正挂载 1x1 隐藏 WebView（同指纹+同 Cookie）后台拿直链
+    if (NexusWebViewPage.isSupportedPlatform) {
+      setState(() => _preparingFileIds.add(file.fileId));
+      NexusWebViewResult silentRes = const NexusWebViewResult();
+      try {
+        silentRes = await NexusWebViewPage.trySilentFetchDownloadUrl(
+          context: context,
+          modId: mod.modId,
+          fileId: file.fileId,
+        );
+      } finally {
+        if (mounted) setState(() => _preparingFileIds.remove(file.fileId));
+      }
+
+      if (silentRes.interceptedDownloadUrl != null &&
+          silentRes.interceptedDownloadUrl!.isNotEmpty) {
+        widget.downloadManager.enqueueDirectUrlDownload(
+          mod: mod,
+          file: file,
+          downloadUrl: silentRes.interceptedDownloadUrl!,
+          displayModName: displayTitle,
+          cookieHeader: silentRes.cookieHeader,
+          userAgent: silentRes.userAgent,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已直接开始下载：${_zhFileNames[file.fileId] ?? file.name}'),
+            action: SnackBarAction(
+              label: '查看进度',
+              onPressed: _openDownloadManager,
+            ),
+          ),
+        );
+        return;
+      }
+
+      // 仅当未登录或 N 网强制要求真人验证时才弹出小窗，并标明原因
+      if (!mounted) return;
+      final reasonTip = switch (silentRes.failureReason) {
+        'cf_challenge' => '请完成真人验证',
+        'not_logged_in' => '请先登录 N 网',
+        _ => '安全验证与下载',
+      };
+      final res = await showModalBottomSheet<NexusWebViewResult>(
+        context: context,
+        isScrollControlled: true,
+        enableDrag: false,
+        useSafeArea: true,
+        clipBehavior: Clip.antiAlias,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        ),
+        builder: (ctx) => SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.78,
+          child: NexusWebViewPage(
+            mode: NexusWebViewMode.downloadIntercept,
+            initialUrl: mod.fileDownloadPageUrl(file.fileId),
+            title: '$reasonTip · ${_zhFileNames[file.fileId] ?? file.name}',
+          ),
+        ),
+      );
+      final interceptedUrl = res?.interceptedDownloadUrl;
+      if (interceptedUrl != null && interceptedUrl.isNotEmpty) {
+        widget.downloadManager.enqueueDirectUrlDownload(
+          mod: mod,
+          file: file,
+          downloadUrl: interceptedUrl,
+          displayModName: displayTitle,
+          cookieHeader: res?.cookieHeader,
+          userAgent: res?.userAgent,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已开始下载：${_zhFileNames[file.fileId] ?? file.name}'),
+            action: SnackBarAction(
+              label: '查看进度',
+              onPressed: _openDownloadManager,
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    // 3. 桌面端打开浏览器精准下载页
+    final ok = await widget.installerService.openFreeDownloadPage(mod, file);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? '已打开 N 网下载页，点击 Slow Download 即可下载。'
+              : '无法打开浏览器，请手动访问：${mod.nexusFilesPageUrl}',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mod = _mod;
+    final compat = widget.compatService.lookup(widget.modId);
+    final isFav = widget.settingsService.isFavorite(widget.modId);
+    final isPremium = widget.settingsService.settings.isPremiumAccount;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(mod != null ? 'MOD #${mod.modId}' : '加载中...'),
+        actions: [
+          if (mod != null) ...[
+            IconButton(
+              tooltip: isFav ? '取消收藏' : '加入收藏',
+              icon: Icon(
+                isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                color: isFav ? Colors.redAccent : null,
+                size: 20,
+              ),
+              onPressed: () async {
+                await widget.settingsService.toggleFavorite(mod);
+                if (mounted) setState(() {});
+              },
+            ),
+            IconButton(
+              tooltip: '在浏览器打开 N 网原页',
+              icon: const Icon(Icons.open_in_new_rounded, size: 20),
+              onPressed: () => launchUrl(
+                Uri.parse(mod.nexusPageUrl),
+                mode: LaunchMode.externalApplication,
+              ),
+            ),
+          ],
+        ],
+      ),
+      body: _loading && mod == null
+          ? const Center(child: CircularProgressIndicator())
+          : _errorMsg != null && mod == null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_errorMsg!, textAlign: TextAlign.center),
+                        const SizedBox(height: 10),
+                        FilledButton(
+                          onPressed: _loadAll,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : _buildDetailBody(context, mod!, compat, isPremium),
+    );
+  }
+
+  Widget _buildDetailBody(
+    BuildContext context,
+    NexusMod mod,
+    SmapiCompatibility compat,
+    bool isPremium,
+  ) {
+    final theme = Theme.of(context);
+    final mainFiles = _files
+        .where((f) => f.category.toUpperCase() != 'OLD_VERSION')
+        .toList();
+    final oldFiles = _files
+        .where((f) => f.category.toUpperCase() == 'OLD_VERSION')
+        .toList();
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 920),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 28),
+          children: [
+            // 1. 紧凑头部卡片
+            Card(
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (mod.pictureUrl.isNotEmpty)
+                    AspectRatio(
+                      aspectRatio: 16 / 8,
+                      child: CachedNetworkImage(
+                        imageUrl: mod.pictureUrl,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _zhTitle != null && _zhTitle != mod.name
+                              ? _zhTitle!
+                              : mod.name,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 16,
+                          ),
+                        ),
+                        if (_zhTitle != null && _zhTitle != mod.name) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            mod.name,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            CompatBadge(compat: compat, compact: true),
+                            _metaPill(
+                              ModCategoryGroup.translateRawCategory(
+                                mod.categoryName,
+                              ),
+                            ),
+                            _metaPill('作者: ${mod.author}'),
+                            if (mod.version.isNotEmpty)
+                              _metaPill('v${mod.version}'),
+                            _metaPill(
+                              '👍 ${StardewTheme.formatCount(mod.endorsements)} · ⬇️ ${StardewTheme.formatCount(mod.downloads)}',
+                            ),
+                            if (mod.updatedAt != null)
+                              Text(
+                                '更新 ${DateFormat('yyyy-MM-dd').format(mod.updatedAt!.toLocal())}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: theme.colorScheme.outline,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+
+            // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置）
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _buildDetailTabBox(0, Icons.article_outlined, '简报与详情'),
+                  const SizedBox(width: 6),
+                  _buildDetailTabBox(
+                    1,
+                    Icons.download_rounded,
+                    '文件 (${mainFiles.length})',
+                  ),
+                  const SizedBox(width: 6),
+                  _buildDetailTabBox(
+                    2,
+                    Icons.account_tree_outlined,
+                    '前置 (${mod.requirements.length})',
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+
+            // 3. 选项卡内容区
+            if (_selectedDetailTab == 0) ...[
+              // 简报卡片
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.auto_awesome_rounded,
+                              color: theme.colorScheme.primary, size: 17),
+                          const SizedBox(width: 6),
+                          const Text(
+                            '中文简报',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _zhSummary ?? mod.summary,
+                        style: const TextStyle(fontSize: 13, height: 1.5),
+                      ),
+                      if (_zhHighlights.isNotEmpty) ...[
+                        const Divider(height: 16),
+                        ..._zhHighlights.map(
+                          (item) => Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '• ',
+                                  style: TextStyle(
+                                    color: theme.colorScheme.primary,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    item,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      height: 1.4,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              // 结构化详细介绍卡片（带真正可折叠块、章节标题、等宽代码块）
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.subject_rounded,
+                              color: theme.colorScheme.primary, size: 17),
+                          const SizedBox(width: 6),
+                          const Text(
+                            '详细介绍',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const Spacer(),
+                          SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(
+                                value: false,
+                                label: Text('中文', style: TextStyle(fontSize: 11.5)),
+                              ),
+                              ButtonSegment(
+                                value: true,
+                                label: Text('原文', style: TextStyle(fontSize: 11.5)),
+                              ),
+                            ],
+                            selected: {_showOriginalLongText},
+                            onSelectionChanged: (s) {
+                              setState(() => _showOriginalLongText = s.first);
+                            },
+                            style: const ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_translatingLongText && !_showOriginalLongText) ...[
+                        const SizedBox(height: 6),
+                        const LinearProgressIndicator(minHeight: 2),
+                      ],
+                      const SizedBox(height: 10),
+                      if (_rawBlocks.isEmpty)
+                        Text(
+                          _zhSummary ?? mod.summary,
+                          style: const TextStyle(fontSize: 13, height: 1.5),
+                        )
+                      else
+                        ...List.generate(_rawBlocks.length, (i) {
+                          final block = _showOriginalLongText
+                              ? _rawBlocks[i]
+                              : (_zhBlocks[i] ?? _rawBlocks[i]);
+                          return _buildStructuredBlock(context, block);
+                        }),
+                      if (_descImages.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        const Text(
+                          '预览图',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        SizedBox(
+                          height: 136,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            itemCount: _descImages.length,
+                            separatorBuilder: (_, _) => const SizedBox(width: 8),
+                            itemBuilder: (_, i) => ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: CachedNetworkImage(
+                                imageUrl: _descImages[i],
+                                height: 136,
+                                fit: BoxFit.cover,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ] else if (_selectedDetailTab == 1) ...[
+              // 文件下载选项卡（已中文化 + 移除技术黑话标签）
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.download_rounded,
+                              color: theme.colorScheme.primary, size: 17),
+                          const SizedBox(width: 6),
+                          const Text(
+                            '可下载文件列表',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const Spacer(),
+                          if (isPremium)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.amber.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '会员直连',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.orange.shade900,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      if (_loading && _files.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Center(child: CircularProgressIndicator()),
+                        )
+                      else if (mainFiles.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 12),
+                          child: Text('暂无可用主文件，请点击右上角在 N 网原页查看。'),
+                        )
+                      else
+                        ...mainFiles.map(_buildFileRow),
+                      if (oldFiles.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        TextButton.icon(
+                          onPressed: () =>
+                              setState(() => _showOldFiles = !_showOldFiles),
+                          icon: Icon(
+                            _showOldFiles
+                                ? Icons.expand_less
+                                : Icons.expand_more,
+                            size: 18,
+                          ),
+                          label: Text(
+                            _showOldFiles
+                                ? '收起历史版本（${oldFiles.length}）'
+                                : '展开历史版本（${oldFiles.length}）',
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
+                        ),
+                        if (_showOldFiles) ...oldFiles.map(_buildFileRow),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ] else ...[
+              // 前置依赖选项卡
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.account_tree_outlined,
+                              color: theme.colorScheme.secondary, size: 17),
+                          const SizedBox(width: 6),
+                          const Text(
+                            '必装前置 MOD（点击直达）',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (mod.requirements.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 14),
+                          child: Text(
+                            '该 MOD 无需额外前置依赖，或仅需基础 SMAPI 框架。',
+                            style: TextStyle(fontSize: 12.5),
+                          ),
+                        )
+                      else
+                        ...mod.requirements.map((req) {
+                          final canJumpInternal =
+                              !req.externalRequirement && req.modId != null;
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              canJumpInternal
+                                  ? Icons.extension_rounded
+                                  : Icons.public_rounded,
+                              size: 18,
+                              color: theme.colorScheme.primary,
+                            ),
+                            title: Text(
+                              req.modName,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: req.notes.isNotEmpty
+                                ? Text(
+                                    req.notes,
+                                    maxLines: 2,
+                                    style: const TextStyle(fontSize: 11.5),
+                                  )
+                                : null,
+                            trailing: FilledButton.tonal(
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                              ),
+                              onPressed: () {
+                                if (canJumpInternal) {
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => ModDetailPage(
+                                        modId: req.modId!,
+                                        settingsService: widget.settingsService,
+                                        apiService: widget.apiService,
+                                        compatService: widget.compatService,
+                                        translationService:
+                                            widget.translationService,
+                                        installerService:
+                                            widget.installerService,
+                                        downloadManager: widget.downloadManager,
+                                      ),
+                                    ),
+                                  );
+                                } else if (req.url.isNotEmpty) {
+                                  launchUrl(
+                                    Uri.parse(req.url),
+                                    mode: LaunchMode.externalApplication,
+                                  );
+                                }
+                              },
+                              child: Text(
+                                canJumpInternal ? '查看' : '外链',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          );
+                        }),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 渲染单个结构化 BBCode 区块（标题 / 真正可展开折叠面板 / 等宽代码块 / 要点列表 / 正文）
+  Widget _buildStructuredBlock(BuildContext context, BbcodeBlock block) {
+    final theme = Theme.of(context);
+    switch (block.type) {
+      case BbcodeBlockType.heading:
+        return Padding(
+          padding: const EdgeInsets.only(top: 12, bottom: 6),
+          child: Container(
+            padding: const EdgeInsets.only(left: 8),
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(color: theme.colorScheme.primary, width: 3),
+              ),
+            ),
+            child: Text(
+              block.content,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        );
+
+      case BbcodeBlockType.spoiler:
+        return Container(
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surfaceContainerHighest
+                .withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: theme.colorScheme.outlineVariant),
+          ),
+          child: Theme(
+            data: theme.copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              dense: true,
+              tilePadding: const EdgeInsets.symmetric(horizontal: 10),
+              childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              leading: Icon(
+                Icons.unfold_more_rounded,
+                size: 16,
+                color: theme.colorScheme.primary,
+              ),
+              title: Text(
+                block.title ?? '折叠内容（点击展开）',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SelectableText(
+                    block.content,
+                    style: const TextStyle(fontSize: 12.5, height: 1.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+
+      case BbcodeBlockType.code:
+        return Container(
+          width: double.infinity,
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: theme.brightness == Brightness.dark
+                ? Colors.black.withValues(alpha: 0.35)
+                : const Color(0xFFF1EFEA),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: theme.colorScheme.outlineVariant),
+          ),
+          child: SelectableText(
+            block.content,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 11.5,
+              height: 1.45,
+            ),
+          ),
+        );
+
+      case BbcodeBlockType.bulletList:
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: block.items
+                .map(
+                  (item) => Padding(
+                    padding: const EdgeInsets.only(bottom: 4, left: 4),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '• ',
+                          style: TextStyle(
+                            color: theme.colorScheme.primary,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        Expanded(
+                          child: SelectableText(
+                            item,
+                            style: const TextStyle(fontSize: 12.5, height: 1.48),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+        );
+
+      case BbcodeBlockType.paragraph:
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: SelectableText(
+            block.content,
+            style: const TextStyle(fontSize: 12.8, height: 1.55),
+          ),
+        );
+    }
+  }
+
+  Widget _metaPill(String text) {
+    final theme = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(text, style: const TextStyle(fontSize: 11)),
+    );
+  }
+
+  Widget _buildDetailTabBox(int index, IconData icon, String label) {
+    final selected = _selectedDetailTab == index;
+    final theme = Theme.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => setState(() => _selectedDetailTab = index),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected
+              ? theme.colorScheme.primary
+              : theme.cardColor,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected
+                ? theme.colorScheme.primary
+                : theme.colorScheme.outlineVariant,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: selected
+                  ? theme.colorScheme.onPrimary
+                  : theme.colorScheme.onSurface,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: selected
+                    ? theme.colorScheme.onPrimary
+                    : theme.colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFileRow(ModFile file) {
+    final activeTask = _mod != null
+        ? widget.downloadManager.findActiveTask(_mod!.modId, file.fileId)
+        : null;
+    final isDownloading = activeTask != null;
+    final isPreparing = _preparingFileIds.contains(file.fileId);
+    final progress = activeTask?.progress ?? 0.0;
+    final dateStr = file.uploadedTimestamp > 0
+        ? DateFormat('yyyy-MM-dd').format(
+            DateTime.fromMillisecondsSinceEpoch(file.uploadedTimestamp * 1000),
+          )
+        : '';
+
+    final zhName = _zhFileNames[file.fileId];
+    final zhDesc = _zhFileDescs[file.fileId];
+    final rawDesc = BbcodeParser.toReadableText(file.description);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  file.categoryLabel,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: Theme.of(context).colorScheme.onPrimaryContainer,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      zhName != null && zhName.isNotEmpty ? zhName : file.name,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (zhName != null && zhName != file.name)
+                      Text(
+                        file.name,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: Theme.of(context).colorScheme.outline,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                height: 30,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  onPressed: isPreparing
+                      ? null
+                      : (isDownloading
+                          ? _openDownloadManager
+                          : () => _handleDownload(file)),
+                  icon: isPreparing
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          isDownloading
+                              ? Icons.downloading_rounded
+                              : Icons.download_rounded,
+                          size: 14,
+                        ),
+                  label: Text(
+                    isPreparing
+                        ? '连接中'
+                        : (isDownloading
+                            ? '${(progress * 100).toInt()}%'
+                            : '下载'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '版本：${file.version.isEmpty ? '-' : file.version} · ${file.formattedSize}${dateStr.isNotEmpty ? ' · $dateStr' : ''}',
+            style: TextStyle(
+              fontSize: 11,
+              color: Theme.of(context).colorScheme.outline,
+            ),
+          ),
+          if (rawDesc.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              zhDesc != null && zhDesc.isNotEmpty ? zhDesc : rawDesc,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, height: 1.4),
+            ),
+          ],
+          if (isDownloading) ...[
+            const SizedBox(height: 6),
+            LinearProgressIndicator(value: progress, minHeight: 3),
+          ],
+        ],
+      ),
+    );
+  }
+}

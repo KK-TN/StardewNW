@@ -1,0 +1,224 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/services.dart';
+
+/// Shizuku 运行与授权状态
+enum ShizukuStatus {
+  /// 非 Android 平台
+  unsupported,
+
+  /// 手机未安装 Shizuku
+  notInstalled,
+
+  /// 已安装但未启动无线调试服务
+  notRunning,
+
+  /// 已启动，等待授予星露谷NW访问权限
+  permissionNeeded,
+
+  /// 已就绪，可直接穿透读写 Android/data/abc.smapi.gameloader/files/mods
+  ready,
+}
+
+/// Android 原生 Shizuku、存储、SAF 与 WebView Cookie 通道
+class AndroidStorageService {
+  static const _channel = MethodChannel('com.stardewnw/storage');
+  static const String smapiDefaultModsDir =
+      '/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods';
+
+  // ==================== Shizuku 免 Root 穿透 Android/data 通道 ====================
+
+  /// 查询当前 Shizuku 状态
+  static Future<ShizukuStatus> getShizukuStatus() async {
+    if (!Platform.isAndroid) return ShizukuStatus.unsupported;
+    try {
+      final s = await _channel.invokeMethod<String>('getShizukuStatus');
+      switch (s) {
+        case 'not_installed':
+          return ShizukuStatus.notInstalled;
+        case 'not_running':
+          return ShizukuStatus.notRunning;
+        case 'permission_needed':
+          return ShizukuStatus.permissionNeeded;
+        case 'ready':
+          return ShizukuStatus.ready;
+        default:
+          return ShizukuStatus.notRunning;
+      }
+    } catch (_) {
+      return ShizukuStatus.notRunning;
+    }
+  }
+
+  /// 弹出 Shizuku 官方权限授予窗口
+  static Future<bool> requestShizukuPermission() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final res =
+          await _channel.invokeMethod<bool>('requestShizukuPermission');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 一键拉起 Shizuku App（便于用户点击启动）
+  static Future<bool> openShizukuApp() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final res = await _channel.invokeMethod<bool>('openShizukuApp');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 通过 Shizuku 扫描 SMAPI Mods 目录下的所有模组与 manifest.json
+  static Future<List<Map<String, dynamic>>> shizukuListMods({
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final jsonStr = await _channel.invokeMethod<String>(
+      'shizukuListMods',
+      {'modsDir': modsDir},
+    );
+    if (jsonStr == null || jsonStr.isEmpty) return const [];
+    final decoded = jsonDecode(jsonStr);
+    if (decoded is! List) return const [];
+    return decoded.whereType<Map<String, dynamic>>().toList();
+  }
+
+  /// 通过 Shizuku 一键启用 / 禁用模组
+  static Future<bool> shizukuToggleMod(
+    String modsDir,
+    String folderName,
+  ) async {
+    final res = await _channel.invokeMethod<bool>(
+      'shizukuToggleMod',
+      {'modsDir': modsDir, 'folderName': folderName},
+    );
+    return res ?? false;
+  }
+
+  /// 通过 Shizuku 删除单个模组
+  static Future<bool> shizukuDeleteMod(
+    String modsDir,
+    String folderName,
+  ) async {
+    final res = await _channel.invokeMethod<bool>(
+      'shizukuDeleteMod',
+      {'modsDir': modsDir, 'folderName': folderName},
+    );
+    return res ?? false;
+  }
+
+  /// 通过 Shizuku 一键清空全部模组
+  static Future<int> shizukuClearMods(String modsDir) async {
+    final res = await _channel.invokeMethod<int>(
+      'shizukuClearMods',
+      {'modsDir': modsDir},
+    );
+    return res ?? 0;
+  }
+
+  /// 通过 Shizuku 直接把 .zip 压缩包静默解压写入 SMAPI 手机版 mods 目录
+  static Future<int> shizukuExtractZip({
+    required String zipPath,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<int>(
+      'shizukuExtractZip',
+      {'modsDir': modsDir, 'zipPath': zipPath},
+    );
+    return res ?? 0;
+  }
+
+  // ==================== 基础存储 & Cookie & SAF 通道 ====================
+
+  static Future<bool> hasAllFilesAccess() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final res = await _channel.invokeMethod<bool>('hasAllFilesAccess');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> requestAllFilesAccess() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final res = await _channel.invokeMethod<bool>('requestAllFilesAccess');
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String> getNexusCookies() async {
+    if (!Platform.isAndroid) return '';
+    try {
+      final res = await _channel.invokeMethod<String>('getNexusCookies');
+      return res ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<String?> requestSmapiSafAccess({
+    String subPath = 'Android/data/abc.smapi.gameloader/files/mods',
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>(
+        'requestSmapiSafAccess',
+        {'subPath': subPath},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<List<Map<String, dynamic>>> listSafMods(String treeUri) async {
+    final res = await _channel.invokeMethod<List<dynamic>>(
+      'listSafMods',
+      {'treeUri': treeUri},
+    );
+    if (res == null) return const [];
+    return res
+        .whereType<Map<dynamic, dynamic>>()
+        .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+        .toList();
+  }
+
+  static Future<bool> toggleSafMod(String treeUri, String folderName) async {
+    final res = await _channel.invokeMethod<bool>(
+      'toggleSafMod',
+      {'treeUri': treeUri, 'folderName': folderName},
+    );
+    return res ?? false;
+  }
+
+  static Future<bool> deleteSafMod(String treeUri, String folderName) async {
+    final res = await _channel.invokeMethod<bool>(
+      'deleteSafMod',
+      {'treeUri': treeUri, 'folderName': folderName},
+    );
+    return res ?? false;
+  }
+
+  static Future<int> clearSafMods(String treeUri) async {
+    final res = await _channel.invokeMethod<int>(
+      'clearSafMods',
+      {'treeUri': treeUri},
+    );
+    return res ?? 0;
+  }
+
+  static Future<int> extractZipToSafMods(String treeUri, String zipPath) async {
+    final res = await _channel.invokeMethod<int>(
+      'extractZipToSafMods',
+      {'treeUri': treeUri, 'zipPath': zipPath},
+    );
+    return res ?? 0;
+  }
+}

@@ -1,0 +1,260 @@
+package com.stardewnw.stardew_nw
+
+import android.content.Context
+import androidx.annotation.Keep
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.ZipInputStream
+import kotlin.system.exitProcess
+
+/**
+ * 运行在 Shizuku 特权进程（ADB Shell UID 2000）中的星露谷 Mods 文件服务。
+ * 1. 完全对齐 SMAPI-Android-Launcher 官方 ModInstaller 逻辑（暂存区解包 -> 递归找 manifest.json -> 自动剥壳复制）；
+ * 2. 写入后对 Mods 目录及全部子文件执行 chmod 777 与全局可读写赋权，解决 Android 14/15 FUSE 跨 UID 读不到的问题。
+ */
+@Keep
+class SmapiFileService : ISmapiFileService.Stub {
+
+    @Keep
+    constructor() : super()
+
+    @Keep
+    constructor(@Suppress("UNUSED_PARAMETER") context: Context) : super()
+
+    override fun destroy() {
+        exitProcess(0)
+    }
+
+    override fun listModsJson(modsDirPath: String?): String {
+        val dir = File(modsDirPath ?: return "[]")
+        if (!dir.exists() || !dir.isDirectory) {
+            return "[]"
+        }
+        val arr = JSONArray()
+        val children = dir.listFiles() ?: return "[]"
+        for (child in children) {
+            if (!child.isDirectory) continue
+            val folderName = child.name
+            val enabled = !folderName.startsWith(".")
+            val manifest = findManifest(child, 0)
+            val obj = JSONObject()
+            obj.put("dirPath", child.absolutePath)
+            obj.put("folderName", folderName)
+            obj.put(
+                "name",
+                manifest?.optString("Name")?.takeIf { it.isNotBlank() }
+                    ?: if (enabled) folderName else folderName.removePrefix(".")
+            )
+            obj.put("version", manifest?.optString("Version")?.takeIf { it.isNotBlank() } ?: "-")
+            obj.put("author", manifest?.optString("Author")?.takeIf { it.isNotBlank() } ?: "未知作者")
+            obj.put("description", manifest?.optString("Description") ?: "")
+            obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
+            obj.put("enabled", enabled)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    override fun toggleMod(modsDirPath: String?, folderName: String?): Boolean {
+        if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank()) return false
+        val src = File(modsDirPath, folderName)
+        if (!src.exists() || !src.isDirectory) return false
+        val newName = if (folderName.startsWith(".")) {
+            folderName.trimStart('.')
+        } else {
+            ".$folderName"
+        }
+        val dst = File(modsDirPath, newName)
+        val ok = src.renameTo(dst)
+        if (ok) fixPermissionsRecursive(dst)
+        return ok
+    }
+
+    override fun deleteMod(modsDirPath: String?, folderName: String?): Boolean {
+        if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank()) return false
+        val target = File(modsDirPath, folderName)
+        if (!target.exists()) return false
+        return target.deleteRecursively()
+    }
+
+    override fun clearAllMods(modsDirPath: String?): Int {
+        if (modsDirPath.isNullOrBlank()) return 0
+        val dir = File(modsDirPath)
+        if (!dir.exists() || !dir.isDirectory) return 0
+        var count = 0
+        for (child in dir.listFiles() ?: emptyArray()) {
+            if (child.isDirectory && child.deleteRecursively()) {
+                count++
+            }
+        }
+        return count
+    }
+
+    override fun extractZipToMods(modsDirPath: String?, zipPath: String?): Int {
+        if (modsDirPath.isNullOrBlank() || zipPath.isNullOrBlank()) return -1
+        val baseModsDir = File(modsDirPath)
+        if (!baseModsDir.exists()) baseModsDir.mkdirs()
+        val zipFile = File(zipPath)
+        if (!zipFile.exists()) return -2
+
+        // 1. 先解压到同级临时目录（对齐 SMAPI 官方 ModInstaller 的 staging 机制，自动剥壳并兼容多 MOD 合集）
+        val stagingDir = File(baseModsDir.parentFile ?: baseModsDir, ".stardewnw_staging_${System.currentTimeMillis()}")
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
+
+        var copiedFileCount = 0
+        try {
+            val canonicalStaging = stagingDir.canonicalPath
+            ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+                val buffer = ByteArray(16384)
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val rawName = entry.name.replace("\\", "/").trimStart('/')
+                    if (rawName.isEmpty() || rawName.contains("..")) {
+                        zis.closeEntry()
+                        continue
+                    }
+                    val outFile = File(stagingDir, rawName)
+                    val canonicalOut = outFile.canonicalPath
+                    if (!canonicalOut.startsWith(canonicalStaging)) {
+                        zis.closeEntry()
+                        continue
+                    }
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos ->
+                            while (true) {
+                                val read = zis.read(buffer)
+                                if (read <= 0) break
+                                fos.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+
+            // 2. 递归定位所有包含 manifest.json 的真正 MOD 文件夹
+            val modRoots = mutableListOf<File>()
+            collectModRoots(stagingDir, modRoots)
+
+            val fallbackFolderName = zipFile.nameWithoutExtension
+                .replace(Regex("[<>:\"/\\\\|?*]"), "_")
+                .ifBlank { "InstalledMod" }
+
+            if (modRoots.isNotEmpty()) {
+                for (modDir in modRoots) {
+                    val destFolderName = if (modDir.canonicalPath == canonicalStaging) {
+                        fallbackFolderName
+                    } else {
+                        modDir.name
+                    }
+                    val destDir = File(baseModsDir, destFolderName)
+                    copiedFileCount += copyDirRecursive(modDir, destDir)
+                }
+            } else {
+                // 非 SMAPI 标准包兜底：直接复制顶层内容
+                val topEntries = stagingDir.listFiles() ?: emptyArray()
+                if (topEntries.size == 1 && topEntries[0].isDirectory) {
+                    copiedFileCount += copyDirRecursive(
+                        topEntries[0],
+                        File(baseModsDir, topEntries[0].name)
+                    )
+                } else {
+                    copiedFileCount += copyDirRecursive(
+                        stagingDir,
+                        File(baseModsDir, fallbackFolderName)
+                    )
+                }
+            }
+
+            // 3. 彻底放开 Mods 目录及全部子目录/文件的跨进程读写权限（解决 Android 14/15 FUSE 跨 UID 读不到的问题）
+            fixPermissionsRecursive(baseModsDir)
+            try {
+                val safePath = baseModsDir.absolutePath.replace("\"", "\\\"")
+                val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+        } finally {
+            stagingDir.deleteRecursively()
+        }
+        return copiedFileCount
+    }
+
+    private fun collectModRoots(dir: File, out: MutableList<File>) {
+        val manifest = File(dir, "manifest.json")
+        if (manifest.exists() && manifest.isFile) {
+            out.add(dir)
+            return
+        }
+        for (child in dir.listFiles() ?: emptyArray()) {
+            if (child.isDirectory) {
+                collectModRoots(child, out)
+            }
+        }
+    }
+
+    private fun copyDirRecursive(src: File, dst: File): Int {
+        if (!dst.exists()) dst.mkdirs()
+        var count = 0
+        for (item in src.listFiles() ?: emptyArray()) {
+            val target = File(dst, item.name)
+            if (item.isDirectory) {
+                count += copyDirRecursive(item, target)
+            } else {
+                item.copyTo(target, overwrite = true)
+                target.setReadable(true, false)
+                target.setWritable(true, false)
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun fixPermissionsRecursive(file: File) {
+        try {
+            file.setReadable(true, false)
+            file.setWritable(true, false)
+            if (file.isDirectory) {
+                file.setExecutable(true, false)
+                for (child in file.listFiles() ?: emptyArray()) {
+                    fixPermissionsRecursive(child)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun findManifest(dir: File, depth: Int): JSONObject? {
+        val direct = File(dir, "manifest.json")
+        if (direct.exists() && direct.isFile) {
+            return parseManifest(direct)
+        }
+        if (depth >= 1) return null
+        for (sub in dir.listFiles() ?: emptyArray()) {
+            if (sub.isDirectory) {
+                val nested = findManifest(sub, depth + 1)
+                if (nested != null) return nested
+            }
+        }
+        return null
+    }
+
+    private fun parseManifest(file: File): JSONObject? {
+        return try {
+            val raw = file.readText(Charsets.UTF_8)
+                .removePrefix("\uFEFF")
+                .replace(Regex(",(\\s*[}\\]])"), "$1")
+            JSONObject(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

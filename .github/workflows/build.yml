@@ -1,0 +1,127 @@
+name: Build StardewNW (Windows & Android)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run static analysis & tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Bundle VC++ runtime DLLs & Package Portable ZIP
+        shell: pwsh
+        run: |
+          $outDir = "build/windows/x64/runner/Release"
+          $bundleDir = "dist/StardewNW-Windows-x64"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item -Recurse -Force "$outDir/*" $bundleDir
+
+          # 顺手附带微软 VC++ 运行库核心 DLL，确保纯净 Windows 系统解压双击即开
+          $sys32 = "$env:SystemRoot\System32"
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            $src = Join-Path $sys32 $dll
+            if (Test-Path $src) {
+              Copy-Item -Force $src $bundleDir
+            }
+          }
+
+          # 写入中文使用说明
+          @"
+          星露谷NW (StardewNW) Windows 绿色版
+          ====================================
+          1. 请先将整个压缩包完整解压到任意文件夹（不要在压缩包内直接双击运行）。
+          2. 双击 stardew_nw.exe 即可启动使用。
+          3. 在「本地模组」中可一键自动检测 Steam/GOG 星露谷 Mods 目录。
+          "@ | Out-File -FilePath "$bundleDir/使用说明.txt" -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath "artifacts/StardewNW-Windows-x64.zip" -Force
+
+      - name: Upload Windows Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: StardewNW-Windows-x64
+          path: artifacts/StardewNW-Windows-x64.zip
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Use official Gradle distribution on CI
+        run: sed -i 's|mirrors.cloud.tencent.com/gradle|services.gradle.org/distributions|g' android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p artifacts
+          cp build/app/outputs/flutter-apk/app-release.apk artifacts/StardewNW-Android.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StardewNW-Android-APK
+          path: artifacts/StardewNW-Android.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-windows, build-android ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true

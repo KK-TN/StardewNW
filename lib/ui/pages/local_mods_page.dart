@@ -1,0 +1,880 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:url_launcher/url_launcher.dart';
+import '../../services/android_storage_service.dart';
+import '../../services/mod_installer_service.dart';
+import '../../services/settings_service.dart';
+
+/// 本地已安装模组条目模型
+class LocalInstalledMod {
+  const LocalInstalledMod({
+    required this.dirPath,
+    required this.folderName,
+    required this.name,
+    required this.version,
+    required this.author,
+    required this.description,
+    required this.uniqueId,
+    required this.enabled,
+  });
+
+  final String dirPath;
+  final String folderName;
+  final String name;
+  final String version;
+  final String author;
+  final String description;
+  final String uniqueId;
+  final bool enabled;
+}
+
+/// 本地模组管理页（Android 优先通过 Shizuku 免 Root 穿透 Android/data；Windows 直读游戏 Mods 目录）
+class LocalModsPage extends StatefulWidget {
+  const LocalModsPage({
+    super.key,
+    required this.settingsService,
+    required this.installerService,
+  });
+
+  final SettingsService settingsService;
+  final ModInstallerService installerService;
+
+  @override
+  State<LocalModsPage> createState() => _LocalModsPageState();
+}
+
+class _LocalModsPageState extends State<LocalModsPage> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  List<LocalInstalledMod> _mods = [];
+  bool _scanning = false;
+  String? _scanError;
+  int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用
+  ShizukuStatus _shizukuStatus = ShizukuStatus.unsupported;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.settingsService.addListener(_onSettingsChanged);
+    _refreshAll();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    widget.settingsService.removeListener(_onSettingsChanged);
+    super.dispose();
+  }
+
+  void _onSettingsChanged() {
+    if (mounted) _refreshAll();
+  }
+
+  String get _effectiveAndroidModsDir {
+    final saved = widget.settingsService.settings.gameModsDir.trim();
+    if (saved.isNotEmpty && !saved.startsWith('content://')) {
+      // 自动纠偏旧版配置里的小写 /files/mods 为 SMAPI 实际扫描的大写 /files/Mods
+      if (saved.endsWith('abc.smapi.gameloader/files/mods')) {
+        return AndroidStorageService.smapiDefaultModsDir;
+      }
+      return saved;
+    }
+    return AndroidStorageService.smapiDefaultModsDir;
+  }
+
+  /// 检测环境权限/Shizuku 状态并自动扫描已安装模组
+  Future<void> _refreshAll() async {
+    if (Platform.isAndroid) {
+      final st = await AndroidStorageService.getShizukuStatus();
+      if (mounted) setState(() => _shizukuStatus = st);
+      if (st == ShizukuStatus.ready) {
+        await _scanViaShizuku();
+        return;
+      }
+      // 若用户手动选择了普通可访问目录（非 Android/data），也尝试直接扫描
+      final saved = widget.settingsService.settings.gameModsDir.trim();
+      if (saved.isNotEmpty &&
+          !saved.contains('Android/data') &&
+          !saved.startsWith('content://')) {
+        await _scanNormalDirectory(saved);
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _mods = [];
+          _scanError = null;
+          _scanning = false;
+        });
+      }
+      return;
+    }
+
+    final winDir = widget.settingsService.settings.gameModsDir.trim();
+    if (winDir.isEmpty) {
+      setState(() {
+        _mods = [];
+        _scanError = null;
+      });
+      return;
+    }
+    await _scanNormalDirectory(winDir);
+  }
+
+  /// Android Shizuku 通道扫描 SMAPI Mods 目录
+  Future<void> _scanViaShizuku() async {
+    setState(() {
+      _scanning = true;
+      _scanError = null;
+    });
+    try {
+      final targetDir = _effectiveAndroidModsDir;
+      final rawList =
+          await AndroidStorageService.shizukuListMods(modsDir: targetDir);
+      final found = rawList
+          .map(
+            (m) => LocalInstalledMod(
+              dirPath: (m['dirPath'] ?? '').toString(),
+              folderName: (m['folderName'] ?? '').toString(),
+              name: (m['name'] ?? '').toString(),
+              version: (m['version'] ?? '-').toString(),
+              author: (m['author'] ?? '未知作者').toString(),
+              description: (m['description'] ?? '').toString(),
+              uniqueId: (m['uniqueId'] ?? '').toString(),
+              enabled: m['enabled'] == true,
+            ),
+          )
+          .toList();
+      found.sort((a, b) {
+        if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+      if (!mounted) return;
+      setState(() {
+        _mods = found;
+        _scanning = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _mods = [];
+        _scanError = 'Shizuku 扫描失败：$e';
+        _scanning = false;
+      });
+    }
+  }
+
+  /// 普通目录扫描（用于 Windows 端或非 Android/data 的普通安卓目录）
+  Future<void> _scanNormalDirectory(String modsDir) async {
+    setState(() {
+      _scanning = true;
+      _scanError = null;
+    });
+    try {
+      final root = Directory(modsDir);
+      if (!await root.exists()) {
+        setState(() {
+          _mods = [];
+          _scanError = '绑定的目录不存在：\n$modsDir';
+          _scanning = false;
+        });
+        return;
+      }
+      final found = <LocalInstalledMod>[];
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        final folderName = p.basename(entity.path);
+        final isEnabled = !folderName.startsWith('.');
+        final manifest = await _readManifestRecursive(entity, depth: 0);
+        found.add(
+          LocalInstalledMod(
+            dirPath: entity.path,
+            folderName: folderName,
+            name: manifest?['Name']?.toString() ??
+                (isEnabled ? folderName : folderName.substring(1)),
+            version: manifest?['Version']?.toString() ?? '-',
+            author: manifest?['Author']?.toString() ?? '未知作者',
+            description: manifest?['Description']?.toString() ?? '',
+            uniqueId: manifest?['UniqueID']?.toString() ?? '',
+            enabled: isEnabled,
+          ),
+        );
+      }
+      found.sort((a, b) {
+        if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+      if (!mounted) return;
+      setState(() {
+        _mods = found;
+        _scanning = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _mods = [];
+        _scanError = '无法读取该目录：\n$e';
+        _scanning = false;
+      });
+    }
+  }
+
+  Future<Map<String, dynamic>?> _readManifestRecursive(
+    Directory dir, {
+    required int depth,
+  }) async {
+    final directFile = File(p.join(dir.path, 'manifest.json'));
+    if (await directFile.exists()) return _parseManifestFile(directFile);
+    if (depth >= 1) return null;
+    try {
+      await for (final child in dir.list(followLinks: false)) {
+        if (child is Directory) {
+          final nested = await _readManifestRecursive(child, depth: depth + 1);
+          if (nested != null) return nested;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> _parseManifestFile(File file) async {
+    try {
+      var raw = await file.readAsString();
+      if (raw.startsWith('\uFEFF')) raw = raw.substring(1);
+      raw = raw.replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _pickModsDir() async {
+    final selected = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: '选择星露谷物语 Mods 文件夹',
+    );
+    if (selected != null && selected.isNotEmpty) {
+      await widget.settingsService.updateSettings(
+        widget.settingsService.settings.copyWith(gameModsDir: selected),
+      );
+      await _refreshAll();
+    }
+  }
+
+  Future<void> _autoDetectWindowsDir() async {
+    final detected = await widget.installerService.detectWindowsModsDir();
+    if (!mounted) return;
+    if (detected != null) {
+      await widget.settingsService.updateSettings(
+        widget.settingsService.settings.copyWith(gameModsDir: detected),
+      );
+      await _refreshAll();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未自动找到星露谷 Mods 目录，请手动选择。')),
+      );
+    }
+  }
+
+  /// 一键启用 / 禁用
+  Future<void> _toggleModEnabled(LocalInstalledMod mod) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      if (Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready) {
+        final ok = await AndroidStorageService.shizukuToggleMod(
+          _effectiveAndroidModsDir,
+          mod.folderName,
+        );
+        if (!ok) throw Exception('重命名失败');
+      } else {
+        final parent = p.dirname(mod.dirPath);
+        final newFolderName = mod.enabled
+            ? '.${mod.folderName}'
+            : mod.folderName.replaceFirst(RegExp(r'^\.+'), '');
+        await Directory(mod.dirPath).rename(p.join(parent, newFolderName));
+      }
+      await _refreshAll();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(mod.enabled ? '已禁用：${mod.name}' : '已启用：${mod.name}'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('操作失败：$e')));
+    }
+  }
+
+  /// 卸载单个模组
+  Future<void> _deleteSingleMod(LocalInstalledMod mod) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认卸载模组'),
+        content: Text('确定要删除「${mod.name}」文件夹吗？此操作无法撤销。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认卸载'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      if (Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready) {
+        await AndroidStorageService.shizukuDeleteMod(
+          _effectiveAndroidModsDir,
+          mod.folderName,
+        );
+      } else {
+        await Directory(mod.dirPath).delete(recursive: true);
+      }
+      await _refreshAll();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已卸载：${mod.name}')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('卸载失败：$e')),
+      );
+    }
+  }
+
+  /// 一键清空全部模组
+  Future<void> _clearAllMods() async {
+    if (_mods.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('警告：一键清空全部模组'),
+        content: Text('确定要清空全部 ${_mods.length} 个已安装模组吗？此操作无法恢复！'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认一键清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    int deleted = 0;
+    if (Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready) {
+      deleted =
+          await AndroidStorageService.shizukuClearMods(_effectiveAndroidModsDir);
+    } else {
+      for (final mod in _mods) {
+        try {
+          await Directory(mod.dirPath).delete(recursive: true);
+          deleted++;
+        } catch (_) {}
+      }
+    }
+    await _refreshAll();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已清空 $deleted 个本地模组')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isAndroidShizukuReady =
+        Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready;
+    final modsDir = Platform.isAndroid
+        ? _effectiveAndroidModsDir
+        : widget.settingsService.settings.gameModsDir.trim();
+    final canShowList = Platform.isAndroid
+        ? (isAndroidShizukuReady ||
+            (widget.settingsService.settings.gameModsDir.trim().isNotEmpty &&
+                !widget.settingsService.settings.gameModsDir
+                    .contains('Android/data')))
+        : modsDir.isNotEmpty;
+
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final visible = _mods.where((m) {
+      if (_filterState == 1 && !m.enabled) return false;
+      if (_filterState == 2 && m.enabled) return false;
+      if (query.isNotEmpty) {
+        final hay = '${m.name} ${m.author} ${m.folderName} ${m.description}'
+            .toLowerCase();
+        if (!hay.contains(query)) return false;
+      }
+      return true;
+    }).toList();
+
+    final enabledCount = _mods.where((m) => m.enabled).length;
+    final disabledCount = _mods.length - enabledCount;
+    final theme = Theme.of(context);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('本地模组'),
+        actions: [
+          IconButton(
+            tooltip: '刷新状态与目录',
+            onPressed: _refreshAll,
+            icon: const Icon(Icons.refresh_rounded, size: 20),
+          ),
+          if (!Platform.isAndroid)
+            IconButton(
+              tooltip: '切换游戏 Mods 目录',
+              onPressed: _pickModsDir,
+              icon: const Icon(Icons.folder_open_rounded, size: 20),
+            ),
+          if (canShowList && _mods.isNotEmpty)
+            IconButton(
+              tooltip: '一键清空全部模组',
+              onPressed: _clearAllMods,
+              icon: Icon(
+                Icons.delete_sweep_rounded,
+                size: 20,
+                color: theme.colorScheme.error,
+              ),
+            ),
+        ],
+      ),
+      body: !canShowList
+          ? (Platform.isAndroid
+              ? _buildAndroidShizukuGuide(context)
+              : _buildWindowsBindGuide(context))
+          : Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.primaryContainer
+                              .withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              isAndroidShizukuReady
+                                  ? Icons.bolt_rounded
+                                  : Icons.folder_rounded,
+                              size: 15,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                isAndroidShizukuReady
+                                    ? 'Shizuku 已连接 · $modsDir'
+                                    : modsDir,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _searchCtrl,
+                        onChanged: (_) => setState(() {}),
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: '搜索已安装的模组名称、作者或文件夹...',
+                          prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 34,
+                            minHeight: 34,
+                          ),
+                          suffixIcon: _searchCtrl.text.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.clear_rounded, size: 16),
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    setState(() {});
+                                  },
+                                )
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          ChoiceChip(
+                            label: Text(
+                              '全部 (${_mods.length})',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            selected: _filterState == 0,
+                            onSelected: (_) => setState(() => _filterState = 0),
+                          ),
+                          const SizedBox(width: 6),
+                          ChoiceChip(
+                            label: Text(
+                              '已启用 ($enabledCount)',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            selected: _filterState == 1,
+                            onSelected: (_) => setState(() => _filterState = 1),
+                          ),
+                          const SizedBox(width: 6),
+                          ChoiceChip(
+                            label: Text(
+                              '已禁用 ($disabledCount)',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            selected: _filterState == 2,
+                            onSelected: (_) => setState(() => _filterState = 2),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: _scanning
+                      ? const Center(child: CircularProgressIndicator())
+                      : _scanError != null
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(20),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _scanError!,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 12),
+                                    FilledButton.tonalIcon(
+                                      onPressed: _refreshAll,
+                                      icon: const Icon(Icons.refresh_rounded,
+                                          size: 17),
+                                      label: const Text('重试扫描'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : visible.isEmpty
+                              ? const Center(
+                                  child: Text('当前 SMAPI Mods 目录下暂无模组'),
+                                )
+                              : RefreshIndicator(
+                                  onRefresh: _refreshAll,
+                                  child: ListView.separated(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      2,
+                                      12,
+                                      24,
+                                    ),
+                                    itemCount: visible.length,
+                                    separatorBuilder: (_, _) =>
+                                        const SizedBox(height: 8),
+                                    itemBuilder: (context, idx) =>
+                                        _buildModTile(visible[idx]),
+                                  ),
+                                ),
+                ),
+              ],
+            ),
+    );
+  }
+
+  /// Android Shizuku 引导卡片（根据实时状态精准展示对应一键操作按钮）
+  Widget _buildAndroidShizukuGuide(BuildContext context) {
+    final theme = Theme.of(context);
+    String title;
+    String desc;
+    Widget primaryAction;
+
+    switch (_shizukuStatus) {
+      case ShizukuStatus.permissionNeeded:
+        title = 'Shizuku 已运行，点击一键授权';
+        desc = '检测到你手机上的 Shizuku 服务正在运行！只需点下方按钮允许星露谷NW接入，即可立即直接管理 Android/data 下的星露谷 Mods 目录，并解锁一键静默装入 SMAPI。';
+        primaryAction = FilledButton.icon(
+          onPressed: () async {
+            final ok = await AndroidStorageService.requestShizukuPermission();
+            if (ok) {
+              await _refreshAll();
+            } else if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('未获得授权，请在弹窗中点击「始终允许」。')),
+              );
+            }
+          },
+          icon: const Icon(Icons.verified_user_rounded, size: 17),
+          label: const Text('一键授予 Shizuku 权限'),
+        );
+        break;
+      case ShizukuStatus.notRunning:
+        title = '已安装 Shizuku，但服务尚未启动';
+        desc = '请点下方按钮打开 Shizuku 并点击「启动」（通过手机无线调试），启动完成后回到星露谷NW点「立即连接」即可直接穿透管理 Android/data/abc.smapi.gameloader/files/mods。';
+        primaryAction = Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            FilledButton.icon(
+              onPressed: () => AndroidStorageService.openShizukuApp(),
+              icon: const Icon(Icons.open_in_new_rounded, size: 17),
+              label: const Text('打开 Shizuku 去启动'),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: _refreshAll,
+              icon: const Icon(Icons.refresh_rounded, size: 17),
+              label: const Text('已启动，立即连接'),
+            ),
+          ],
+        );
+        break;
+      default:
+        title = '启用 Shizuku，直接管理 SMAPI 模组';
+        desc = 'Android 14/15 系统默认锁死了第三方软件访问 Android/data。\n'
+            '安装开源工具 Shizuku（免 Root，与 MT 管理器 / ZArchiver 同款方案）并开启无线调试启动后，星露谷NW 就能直接扫描、启停、清空游戏里的 MOD，并支持下载完一键静默装入 SMAPI！';
+        primaryAction = Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            FilledButton.icon(
+              onPressed: () => launchUrl(
+                Uri.parse('https://shizuku.rikka.app/zh-hans/download/'),
+                mode: LaunchMode.externalApplication,
+              ),
+              icon: const Icon(Icons.download_rounded, size: 17),
+              label: const Text('前往下载 Shizuku'),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: _refreshAll,
+              icon: const Icon(Icons.refresh_rounded, size: 17),
+              label: const Text('检测 Shizuku 状态'),
+            ),
+          ],
+        );
+        break;
+    }
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.bolt_rounded,
+                  size: 46,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  desc,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                primaryAction,
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWindowsBindGuide(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.extension_outlined,
+              size: 52,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              '尚未绑定星露谷 Mods 目录',
+              style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '绑定星露谷游戏目录下的 Mods 文件夹后，即可直接管理全部已安装模组。',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  onPressed: _pickModsDir,
+                  icon: const Icon(Icons.folder_open_rounded, size: 17),
+                  label: const Text('选择 Mods 文件夹'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _autoDetectWindowsDir,
+                  icon: const Icon(Icons.search_rounded, size: 17),
+                  label: const Text('自动检测 Steam/GOG 目录'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildModTile(LocalInstalledMod mod) {
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: mod.enabled ? Colors.green : Colors.grey,
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    mod.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: mod.enabled
+                          ? theme.colorScheme.onSurface
+                          : theme.colorScheme.outline,
+                    ),
+                  ),
+                ),
+                Transform.scale(
+                  scale: 0.82,
+                  child: Switch(
+                    value: mod.enabled,
+                    onChanged: (_) => _toggleModEnabled(mod),
+                  ),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.secondaryContainer
+                        .withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    'v${mod.version}',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Text('作者: ${mod.author}', style: const TextStyle(fontSize: 11.5)),
+                Text(
+                  mod.folderName,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: theme.colorScheme.outline,
+                  ),
+                ),
+              ],
+            ),
+            if (mod.description.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                mod.description,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: () => _deleteSingleMod(mod),
+                icon: Icon(
+                  Icons.delete_outline,
+                  size: 14,
+                  color: theme.colorScheme.error,
+                ),
+                label: Text(
+                  '卸载',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: theme.colorScheme.error,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
