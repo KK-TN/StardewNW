@@ -27,6 +27,7 @@ enum RequirementInstallState {
   installed('已安装'),
   installedDisabled('已装(已禁用)'),
   smapiReady('已安装(启动器)'),
+  downloadedPendingInstall('已下载·待装入'),
   notInstalled('未安装');
 
   const RequirementInstallState(this.label);
@@ -166,11 +167,12 @@ class InstalledModMatcher {
     );
   }
 
-  /// 精准匹配单条前置依赖是否在本地已安装
+  /// 精准匹配单条前置依赖是否在本地已安装或已下载待装入
   static RequirementMatchResult matchRequirement({
     required ModRequirement req,
     required LocalInstalledScanResult localScan,
     required Set<int> installedDownloadModIds,
+    Set<int> downloadedPendingModIds = const {},
   }) {
     final normReq = _normalize(req.modName);
 
@@ -229,14 +231,20 @@ class InstalledModMatcher {
       }
     }
 
-    // 4. 第三优先级：结合「下载管理」里已标记安装的记录兜底（未连 Shizuku 时也可用）
-    if (req.modId != null &&
-        req.modId! > 0 &&
-        installedDownloadModIds.contains(req.modId)) {
-      return const RequirementMatchResult(
-        state: RequirementInstallState.installed,
-        sourceHint: '已通过星露谷NW下载并安装',
-      );
+    // 4. 第三优先级：结合「下载管理」记录（已安装 / 已下载待装入）
+    if (req.modId != null && req.modId! > 0) {
+      if (installedDownloadModIds.contains(req.modId)) {
+        return const RequirementMatchResult(
+          state: RequirementInstallState.installed,
+          sourceHint: '已通过星露谷NW下载并安装',
+        );
+      }
+      if (downloadedPendingModIds.contains(req.modId)) {
+        return const RequirementMatchResult(
+          state: RequirementInstallState.downloadedPendingInstall,
+          sourceHint: '压缩包已下载完成，点右侧前往下载管理一键装入游戏',
+        );
+      }
     }
 
     return const RequirementMatchResult(

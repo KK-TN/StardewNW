@@ -3,7 +3,9 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../main.dart';
 import '../../models/mod_models.dart';
+import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
 import '../../services/mod_installer_service.dart';
@@ -65,12 +67,15 @@ class _ModDetailPageState extends State<ModDetailPage> {
   final Map<String, String> _zhReqNames = {};
   final Set<int> _preparingFileIds = {};
 
-  // 本地已安装模组扫描快照（用于标注前置是否已安装，避免重复安装）
+  // 本地已安装模组扫描快照（用于标注当前 MOD 及前置是否已安装，避免重复安装）
   LocalInstalledScanResult _localScan = const LocalInstalledScanResult(
     mods: [],
     smapiDetected: false,
     scannedDirectory: false,
   );
+  bool _refreshingLocalScan = false;
+  int _lastKnownInstalledCount = -1;
+  int _lastKnownDownloadsCount = -1;
 
   bool _showOriginalLongText = false;
   bool _translatingLongText = false;
@@ -94,16 +99,71 @@ class _ModDetailPageState extends State<ModDetailPage> {
     super.dispose();
   }
 
-  Future<void> _refreshLocalInstalledScan() async {
-    final scan =
-        await InstalledModMatcher.scanLocalMods(widget.settingsService);
-    if (mounted) {
+  Future<void> _refreshLocalInstalledScan({bool showFeedback = false}) async {
+    if (_refreshingLocalScan) return;
+    if (mounted) setState(() => _refreshingLocalScan = true);
+    try {
+      final scan =
+          await InstalledModMatcher.scanLocalMods(widget.settingsService);
+      if (!mounted) return;
       setState(() => _localScan = scan);
+      if (showFeedback) {
+        final mod = _mod;
+        String msg = '本地模组状态已刷新（共检测到 ${scan.mods.length} 个本地模组）';
+        if (mod != null && mod.requirements.isNotEmpty) {
+          final installedIds = widget.settingsService.downloads
+              .where((d) => d.installed && d.modId > 0)
+              .map((d) => d.modId)
+              .toSet();
+          final pendingIds = widget.settingsService.downloads
+              .where((d) => !d.installed && d.modId > 0)
+              .map((d) => d.modId)
+              .toSet();
+          final results = mod.requirements
+              .map(
+                (req) => InstalledModMatcher.matchRequirement(
+                  req: req,
+                  localScan: scan,
+                  installedDownloadModIds: installedIds,
+                  downloadedPendingModIds: pendingIds,
+                ),
+              )
+              .toList();
+          final okNum = results.where((r) => r.state.isInstalled).length;
+          final pendNum = results
+              .where(
+                (r) =>
+                    r.state == RequirementInstallState.downloadedPendingInstall,
+              )
+              .length;
+          msg = pendNum > 0
+              ? '检测完成：已安装 $okNum/${results.length} 个，另有 $pendNum 个已下载待装入'
+              : '检测完成：已安装 $okNum/${results.length} 个前置';
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _refreshingLocalScan = false);
     }
   }
 
   void _onDownloadChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final downloads = widget.settingsService.downloads;
+    final installedCount = downloads.where((d) => d.installed).length;
+    final totalCount = downloads.length;
+    final changed = installedCount != _lastKnownInstalledCount ||
+        totalCount != _lastKnownDownloadsCount;
+    _lastKnownInstalledCount = installedCount;
+    _lastKnownDownloadsCount = totalCount;
+
+    setState(() {});
+    // 当下载管理刚完成下载或刚装入 SMAPI 时，自动静默同步刷新本地已装状态
+    if (changed) {
+      _refreshLocalInstalledScan(showFeedback: false);
+    }
   }
 
   Future<void> _loadAll() async {
@@ -263,15 +323,21 @@ class _ModDetailPageState extends State<ModDetailPage> {
     }
   }
 
+  /// 使用全局根导航打开下载管理，确保原详情页返回关闭后，浮在底部的「查看进度」按钮依然可点击跳转
   void _openDownloadManager() {
-    Navigator.of(context).push(
+    final nav = rootNavigatorKey.currentState ??
+        (mounted ? Navigator.maybeOf(context) : null);
+    if (nav == null) return;
+    nav
+        .push(
       MaterialPageRoute(
         builder: (_) => DownloadManagerPage(
           downloadManager: widget.downloadManager,
           settingsService: widget.settingsService,
           installerService: widget.installerService,
           onOpenModDetail: (targetModId) {
-            Navigator.of(context).push(
+            final innerNav = rootNavigatorKey.currentState;
+            innerNav?.push(
               MaterialPageRoute(
                 builder: (_) => ModDetailPage(
                   modId: targetModId,
@@ -287,7 +353,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
           },
         ),
       ),
-    );
+    )
+        .then((_) {
+      if (mounted) _refreshLocalInstalledScan(showFeedback: false);
+    });
   }
 
   Future<void> _handleDownload(ModFile file) async {
@@ -903,6 +972,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
         .where((d) => d.installed && d.modId > 0)
         .map((d) => d.modId)
         .toSet();
+    final downloadedPendingIds = widget.settingsService.downloads
+        .where((d) => !d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
 
     final matchResults = mod.requirements
         .map(
@@ -910,6 +983,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             req: req,
             localScan: _localScan,
             installedDownloadModIds: installedDownloadIds,
+            downloadedPendingModIds: downloadedPendingIds,
           ),
         )
         .toList();
@@ -956,13 +1030,21 @@ class _ModDetailPageState extends State<ModDetailPage> {
                     color: Color(0xFF1B8A5A),
                   ),
                 ),
-              )
-            else if (totalCount > 0)
+              ),
+            if (totalCount > 0)
               IconButton(
                 tooltip: '重新检测本地已装前置',
                 visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.refresh_rounded, size: 17),
-                onPressed: _refreshLocalInstalledScan,
+                icon: _refreshingLocalScan
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 17),
+                onPressed: _refreshingLocalScan
+                    ? null
+                    : () => _refreshLocalInstalledScan(showFeedback: true),
               ),
           ],
         ),
@@ -1009,6 +1091,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
                 badgeColor = const Color(0xFFD97706);
                 leadingIcon = Icons.pause_circle_filled_rounded;
                 break;
+              case RequirementInstallState.downloadedPendingInstall:
+                badgeColor = Colors.blue.shade700;
+                leadingIcon = Icons.download_done_rounded;
+                break;
               case RequirementInstallState.notInstalled:
                 badgeColor = theme.colorScheme.outline;
                 leadingIcon = canJumpInternal
@@ -1017,11 +1103,15 @@ class _ModDetailPageState extends State<ModDetailPage> {
                 break;
             }
 
+            final isPendingInstall = match.state ==
+                RequirementInstallState.downloadedPendingInstall;
+
             final subtitleParts = <String>[];
             if (hasZh) subtitleParts.add(req.modName);
             if (match.installedVersion != null) {
               subtitleParts.add('本地 v${match.installedVersion}');
-            } else if (match.sourceHint != null && match.state.isInstalled) {
+            } else if (match.sourceHint != null &&
+                (match.state.isInstalled || isPendingInstall)) {
               subtitleParts.add(match.sourceHint!);
             }
             if (req.notes.isNotEmpty) {
@@ -1032,13 +1122,13 @@ class _ModDetailPageState extends State<ModDetailPage> {
               margin: const EdgeInsets.only(bottom: 6),
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
               decoration: BoxDecoration(
-                color: match.state.isInstalled
+                color: (match.state.isInstalled || isPendingInstall)
                     ? badgeColor.withValues(alpha: 0.06)
                     : theme.colorScheme.surfaceContainerHighest
                         .withValues(alpha: 0.35),
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: match.state.isInstalled
+                  color: (match.state.isInstalled || isPendingInstall)
                       ? badgeColor.withValues(alpha: 0.28)
                       : theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
                 ),
@@ -1048,7 +1138,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
                   Icon(
                     leadingIcon,
                     size: 19,
-                    color: match.state.isInstalled
+                    color: (match.state.isInstalled || isPendingInstall)
                         ? badgeColor
                         : theme.colorScheme.primary,
                   ),
@@ -1105,81 +1195,95 @@ class _ModDetailPageState extends State<ModDetailPage> {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  match.state.isInstalled
-                      ? OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                          ),
-                          onPressed: () async {
-                            if (canJumpInternal) {
-                              await Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ModDetailPage(
-                                    modId: req.modId!,
-                                    settingsService: widget.settingsService,
-                                    apiService: widget.apiService,
-                                    compatService: widget.compatService,
-                                    translationService:
-                                        widget.translationService,
-                                    installerService: widget.installerService,
-                                    downloadManager: widget.downloadManager,
-                                  ),
-                                ),
-                              );
-                              _refreshLocalInstalledScan();
-                            } else if (req.url.isNotEmpty) {
-                              launchUrl(
-                                Uri.parse(req.url),
-                                mode: LaunchMode.externalApplication,
-                              );
-                            }
-                          },
-                          child: Text(
-                            canJumpInternal ? '查看' : '外链',
-                            style: const TextStyle(fontSize: 11.5),
-                          ),
-                        )
-                      : FilledButton.tonal(
-                          style: FilledButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                          ),
-                          onPressed: () async {
-                            if (canJumpInternal) {
-                              await Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ModDetailPage(
-                                    modId: req.modId!,
-                                    settingsService: widget.settingsService,
-                                    apiService: widget.apiService,
-                                    compatService: widget.compatService,
-                                    translationService:
-                                        widget.translationService,
-                                    installerService: widget.installerService,
-                                    downloadManager: widget.downloadManager,
-                                  ),
-                                ),
-                              );
-                              _refreshLocalInstalledScan();
-                            } else if (req.url.isNotEmpty) {
-                              launchUrl(
-                                Uri.parse(req.url),
-                                mode: LaunchMode.externalApplication,
-                              );
-                            }
-                          },
-                          child: Text(
-                            canJumpInternal ? '去安装' : '外链',
-                            style: const TextStyle(fontSize: 11.5),
-                          ),
+                  if (isPendingInstall)
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
                         ),
+                      ),
+                      onPressed: _openDownloadManager,
+                      child: const Text(
+                        '去装入',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                    )
+                  else if (match.state.isInstalled)
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                      ),
+                      onPressed: () async {
+                        if (canJumpInternal) {
+                          await Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => ModDetailPage(
+                                modId: req.modId!,
+                                settingsService: widget.settingsService,
+                                apiService: widget.apiService,
+                                compatService: widget.compatService,
+                                translationService: widget.translationService,
+                                installerService: widget.installerService,
+                                downloadManager: widget.downloadManager,
+                              ),
+                            ),
+                          );
+                          _refreshLocalInstalledScan();
+                        } else if (req.url.isNotEmpty) {
+                          launchUrl(
+                            Uri.parse(req.url),
+                            mode: LaunchMode.externalApplication,
+                          );
+                        }
+                      },
+                      child: Text(
+                        canJumpInternal ? '查看' : '外链',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    )
+                  else
+                    FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                      ),
+                      onPressed: () async {
+                        if (canJumpInternal) {
+                          await Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => ModDetailPage(
+                                modId: req.modId!,
+                                settingsService: widget.settingsService,
+                                apiService: widget.apiService,
+                                compatService: widget.compatService,
+                                translationService: widget.translationService,
+                                installerService: widget.installerService,
+                                downloadManager: widget.downloadManager,
+                              ),
+                            ),
+                          );
+                          _refreshLocalInstalledScan();
+                        } else if (req.url.isNotEmpty) {
+                          launchUrl(
+                            Uri.parse(req.url),
+                            mode: LaunchMode.externalApplication,
+                          );
+                        }
+                      },
+                      child: Text(
+                        canJumpInternal ? '去安装' : '外链',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
                 ],
               ),
             );
@@ -1373,6 +1477,111 @@ class _ModDetailPageState extends State<ModDetailPage> {
       ModPlatformSupport.pcOnly => const Color(0xFFC62828),
     };
 
+    // 检测当前正在浏览的这个 MOD 本身是否已经在本地安装或已下载待装入
+    final selfInstalledIds = widget.settingsService.downloads
+        .where((d) => d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
+    final selfPendingIds = widget.settingsService.downloads
+        .where((d) => !d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
+    final selfMatch = InstalledModMatcher.matchRequirement(
+      req: ModRequirement(
+        modId: mod.modId,
+        modName: mod.name,
+        notes: '',
+        url: '',
+        externalRequirement: false,
+      ),
+      localScan: _localScan,
+      installedDownloadModIds: selfInstalledIds,
+      downloadedPendingModIds: selfPendingIds,
+    );
+    final hasSelfStatus =
+        selfMatch.state != RequirementInstallState.notInstalled;
+    final hasNewerRemoteVer = selfMatch.state ==
+            RequirementInstallState.installed &&
+        selfMatch.installedVersion != null &&
+        mod.version.isNotEmpty &&
+        AppUpdateService.isVersionNewer(
+          mod.version,
+          selfMatch.installedVersion!,
+        );
+
+    Widget? buildSelfInstallBanner() {
+      if (!hasSelfStatus) return null;
+      final Color bg;
+      final IconData icon;
+      final String label;
+      VoidCallback? onTap;
+
+      switch (selfMatch.state) {
+        case RequirementInstallState.installed:
+          bg = const Color(0xFF1B8A5A);
+          icon = Icons.check_circle_rounded;
+          final verStr = selfMatch.installedVersion != null
+              ? ' v${selfMatch.installedVersion}'
+              : '';
+          label = hasNewerRemoteVer
+              ? '已安装$verStr · N网有新版 v${mod.version}'
+              : '已安装$verStr（无需重复下载）';
+          break;
+        case RequirementInstallState.smapiReady:
+          bg = const Color(0xFF1B8A5A);
+          icon = Icons.check_circle_rounded;
+          label = 'SMAPI 启动器已就绪（无需装进 Mods）';
+          break;
+        case RequirementInstallState.installedDisabled:
+          bg = const Color(0xFFD97706);
+          icon = Icons.pause_circle_filled_rounded;
+          label = '本地已安装（当前已禁用，去「本地模组」开启即可）';
+          break;
+        case RequirementInstallState.downloadedPendingInstall:
+          bg = Colors.blue.shade700;
+          icon = Icons.download_done_rounded;
+          label = '已下载压缩包 · 点击前往下载管理装入 ↗';
+          onTap = _openDownloadManager;
+          break;
+        case RequirementInstallState.notInstalled:
+          return null;
+      }
+
+      return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 14, color: Colors.white),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final selfBanner = buildSelfInstallBanner();
+
     final infoContent = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1393,6 +1602,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             ),
           ),
         ],
+        ?selfBanner,
         const SizedBox(height: 8),
         Wrap(
           spacing: 6,

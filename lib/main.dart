@@ -11,6 +11,9 @@ import 'services/translation_service.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/theme/stardew_theme.dart';
 
+/// 全局根导航键：确保浮在任意页面的 SnackBar 操作按钮（如「查看进度」）在原页面返回销毁后仍可正常跳转
+final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -94,6 +97,7 @@ class StardewNwApp extends StatelessWidget {
       listenable: settingsService,
       builder: (context, _) {
         return MaterialApp(
+          navigatorKey: rootNavigatorKey,
           title: '星露谷NW',
           debugShowCheckedModeBanner: false,
           theme: StardewTheme.lightTheme(),

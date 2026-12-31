@@ -456,7 +456,7 @@ Fixed a crash in 1.6.
       );
       expect(smapi.state, RequirementInstallState.smapiReady);
 
-      // 5. 未装且无下载记录 -> 未安装；有下载记录 -> 兜底已安装
+      // 5. 未装且无下载记录 -> 未安装；已下载待装入 -> downloadedPendingInstall；已装 -> installed
       const cbfReq = ModRequirement(
         modId: 21588,
         modName: 'The Return Of Custom Backpack Framework',
@@ -471,6 +471,15 @@ Fixed a crash in 1.6.
           installedDownloadModIds: const {},
         ).state,
         RequirementInstallState.notInstalled,
+      );
+      expect(
+        InstalledModMatcher.matchRequirement(
+          req: cbfReq,
+          localScan: scan,
+          installedDownloadModIds: const {},
+          downloadedPendingModIds: const {21588},
+        ).state,
+        RequirementInstallState.downloadedPendingInstall,
       );
       expect(
         InstalledModMatcher.matchRequirement(
