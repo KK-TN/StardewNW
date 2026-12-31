@@ -41,7 +41,8 @@ jobs:
           FEISHU_FEEDBACK_WEBHOOK: ${{ secrets.FEISHU_FEEDBACK_WEBHOOK }}
         shell: pwsh
         run: |
-          flutter build windows --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$env:FEISHU_FEEDBACK_WEBHOOK"
+          $wh = if ($env:FEISHU_FEEDBACK_WEBHOOK) { $env:FEISHU_FEEDBACK_WEBHOOK.Trim() } else { "" }
+          flutter build windows --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$wh"
 
       - name: Bundle VC++ runtime DLLs & Package Portable ZIP
         shell: pwsh
@@ -110,9 +111,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/stardew_nw_release.jks
+            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/stardew_nw_release.jks
+            CLEAN_STORE_PASS=$(printf "%s" "$STORE_PASSWORD" | tr -d '\r\n')
+            CLEAN_KEY_PASS=$(printf "%s" "$KEY_PASSWORD" | tr -d '\r\n')
+            CLEAN_ALIAS=$(printf "%s" "$KEY_ALIAS" | tr -d '\r\n ')
+            if ! keytool -list -keystore android/app/stardew_nw_release.jks -storepass "$CLEAN_STORE_PASS" -alias "$CLEAN_ALIAS" >/dev/null 2>&1; then
+              DETECTED_ALIAS=$(keytool -list -keystore android/app/stardew_nw_release.jks -storepass "$CLEAN_STORE_PASS" | awk -F',' '/PrivateKeyEntry/ {print $1; exit}')
+              if [ -n "$DETECTED_ALIAS" ]; then
+                CLEAN_ALIAS="$DETECTED_ALIAS"
+              fi
+            fi
             printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=stardew_nw_release.jks\n" \
-              "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
+              "$CLEAN_STORE_PASS" "$CLEAN_KEY_PASS" "$CLEAN_ALIAS" > android/key.properties
             echo "Release signing keystore configured successfully."
           else
             echo "Warning: ANDROID_KEYSTORE_BASE64 secret not set, falling back to debug signing."
@@ -122,7 +132,8 @@ jobs:
         env:
           FEISHU_FEEDBACK_WEBHOOK: ${{ secrets.FEISHU_FEEDBACK_WEBHOOK }}
         run: |
-          flutter build apk --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$FEISHU_FEEDBACK_WEBHOOK"
+          CLEAN_WH=$(printf "%s" "$FEISHU_FEEDBACK_WEBHOOK" | tr -d '\r\n ')
+          flutter build apk --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$CLEAN_WH"
 
       - name: Prepare APK artifact
         run: |
