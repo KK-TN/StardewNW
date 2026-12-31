@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.stardewnw" "\0"
-            VALUE "FileDescription", "stardew_nw" "\0"
+            VALUE "CompanyName", "KK-TN" "\0"
+            VALUE "FileDescription", "StardewNW" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "stardew_nw" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.stardewnw. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 KK-TN. MIT License." "\0"
             VALUE "OriginalFilename", "stardew_nw.exe" "\0"
-            VALUE "ProductName", "stardew_nw" "\0"
+            VALUE "ProductName", "StardewNW" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

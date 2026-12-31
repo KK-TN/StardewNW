@@ -23,7 +23,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 800);
-  if (!window.Create(L"星露谷NW", origin, size)) {
+  // 使用标准 Unicode 宽字符转义，防止英文 CI 环境下中文窗口标题编译成乱码
+  if (!window.Create(L"\u661F\u9732\u8C37NW", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

@@ -168,7 +168,36 @@ enum SmapiCompatStatus {
   final String defaultHint;
 }
 
-/// SMAPI 单条兼容性信息
+/// 平台适配状态（区分 PC 端与安卓 SMAPI 手机端可用性）
+enum ModPlatformSupport {
+  pcAndAndroid(
+    'PC+手机',
+    'PC+手机通用',
+    '电脑端与安卓 SMAPI 手机端均可正常使用',
+  ),
+  androidCaution(
+    '手机慎装',
+    '含代码·手机慎装',
+    '含 C# 代码插件（.dll），PC 端正常；安卓手机端暂未列入实测白名单，可能报错或缺少按键适配',
+  ),
+  pcOnly(
+    '仅限PC',
+    '仅限 PC 端',
+    '已确认不兼容安卓手机端或仅支持桌面环境，手机端强装大概率报错',
+  );
+
+  const ModPlatformSupport(
+    this.compactLabel,
+    this.fullLabel,
+    this.defaultHint,
+  );
+
+  final String compactLabel;
+  final String fullLabel;
+  final String defaultHint;
+}
+
+/// SMAPI 单条兼容性信息（含 1.6 兼容状态与 PC/手机端适配判定）
 class SmapiCompatibility {
   const SmapiCompatibility({
     required this.nexusId,
@@ -176,6 +205,10 @@ class SmapiCompatibility {
     required this.summary,
     this.unofficialUrl,
     this.unofficialVersion,
+    this.isCodeMod = false,
+    this.warnings = const [],
+    this.platformSupport = ModPlatformSupport.pcAndAndroid,
+    this.platformReason = '',
   });
 
   final int nexusId;
@@ -183,6 +216,18 @@ class SmapiCompatibility {
   final String summary;
   final String? unofficialUrl;
   final String? unofficialVersion;
+
+  /// 是否属于含 C# .dll 代码插件的 SMAPI 模组（区别于纯内容包）
+  final bool isCodeMod;
+
+  /// 官方兼容库标注的平台/环境警告
+  final List<String> warnings;
+
+  /// PC 端与安卓手机端适配判定结果
+  final ModPlatformSupport platformSupport;
+
+  /// 平台适配判定的中文说明依据
+  final String platformReason;
 }
 
 /// 前置依赖 MOD 项

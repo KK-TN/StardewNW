@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -11,9 +12,11 @@ import '../../services/translation_service.dart';
 import 'app_settings_page.dart';
 import 'download_manager_page.dart';
 import 'favorites_page.dart';
+import 'feedback_page.dart';
 import 'history_page.dart';
 import 'nexus_webview_page.dart';
 import 'sponsor_page.dart';
+import 'windows_nexus_webview_page.dart';
 
 /// 极简清爽版「我的」页面：只保留账号登录卡片、收藏清单、下载管理、浏览历史与「设置」入口
 class ProfilePage extends StatefulWidget {
@@ -103,6 +106,17 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
+  void _openFeedbackPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => FeedbackPage(
+          settingsService: widget.settingsService,
+          dio: widget.apiService.dio,
+        ),
+      ),
+    );
+  }
+
   Future<void> _showLoginSheet() async {
     await showModalBottomSheet<void>(
       context: context,
@@ -139,7 +153,8 @@ class _ProfilePageState extends State<ProfilePage> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () {
                   Navigator.pop(ctx);
-                  if (NexusWebViewPage.isSupportedPlatform) {
+                  if (NexusWebViewPage.isSupportedPlatform ||
+                      Platform.isWindows) {
                     _loginViaBuiltInWebView();
                   } else {
                     launchUrl(
@@ -180,11 +195,17 @@ class _ProfilePageState extends State<ProfilePage> {
     final messenger = ScaffoldMessenger.of(context);
     final res = await Navigator.of(context).push<NexusWebViewResult>(
       MaterialPageRoute(
-        builder: (_) => const NexusWebViewPage(
-          mode: NexusWebViewMode.login,
-          initialUrl: 'https://users.nexusmods.com/auth/sign_in',
-          title: '登录 Nexus Mods',
-        ),
+        builder: (_) => Platform.isWindows
+            ? const WindowsNexusWebViewPage(
+                mode: NexusWebViewMode.login,
+                initialUrl: 'https://users.nexusmods.com/auth/sign_in',
+                title: '登录 Nexus Mods',
+              )
+            : const NexusWebViewPage(
+                mode: NexusWebViewMode.login,
+                initialUrl: 'https://users.nexusmods.com/auth/sign_in',
+                title: '登录 Nexus Mods',
+              ),
       ),
     );
 
@@ -552,31 +573,61 @@ class _ProfilePageState extends State<ProfilePage> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 4. 「支持作者」入口（微信赞赏码 & 支付宝收款码）
+                  // 4. 「支持作者」与「反馈 Bug」入口
                   Card(
                     clipBehavior: Clip.antiAlias,
-                    child: ListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 4,
-                      ),
-                      leading: CircleAvatar(
-                        radius: 17,
-                        backgroundColor: Colors.amber.withValues(alpha: 0.2),
-                        child: Icon(
-                          Icons.volunteer_activism_rounded,
-                          size: 18,
-                          color: Colors.amber.shade900,
+                    child: Column(
+                      children: [
+                        ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          leading: CircleAvatar(
+                            radius: 17,
+                            backgroundColor:
+                                Colors.amber.withValues(alpha: 0.2),
+                            child: Icon(
+                              Icons.volunteer_activism_rounded,
+                              size: 18,
+                              color: Colors.amber.shade900,
+                            ),
+                          ),
+                          title: const Text(
+                            '支持作者',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: const Text('请开发者喝杯星之果实酒吧的啤酒 🍺'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: _openSponsorPage,
                         ),
-                      ),
-                      title: const Text(
-                        '支持作者',
-                        style: TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      subtitle: const Text('请开发者喝杯星之果实酒吧的啤酒 🍺'),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: _openSponsorPage,
+                        const Divider(height: 1, indent: 14, endIndent: 14),
+                        ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          leading: CircleAvatar(
+                            radius: 17,
+                            backgroundColor:
+                                Colors.teal.withValues(alpha: 0.16),
+                            child: Icon(
+                              Icons.bug_report_outlined,
+                              size: 18,
+                              color: Colors.teal.shade700,
+                            ),
+                          ),
+                          title: const Text(
+                            '反馈 Bug 与建议',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: const Text('免账号软件内直投反馈，自动附带脱敏日志'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: _openFeedbackPage,
+                        ),
+                      ],
                     ),
                   ),
                 ],

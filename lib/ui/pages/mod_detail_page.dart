@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
@@ -14,6 +15,7 @@ import '../theme/stardew_theme.dart';
 import '../widgets/compat_badge.dart';
 import 'download_manager_page.dart';
 import 'nexus_webview_page.dart';
+import 'windows_nexus_webview_page.dart';
 
 /// MOD 详情页：结构化折叠排版 + 并发防乱翻中文翻译 + 文件下载全中文化 + 前置一键跳转
 class ModDetailPage extends StatefulWidget {
@@ -243,6 +245,39 @@ class _ModDetailPageState extends State<ModDetailPage> {
   Future<void> _handleDownload(ModFile file) async {
     final mod = _mod;
     if (mod == null) return;
+    final compat = widget.compatService.lookupForMod(mod);
+
+    // 手机端下载「仅限 PC 端」模组前给出贴心防踩坑提醒
+    if (Platform.isAndroid &&
+        compat.platformSupport == ModPlatformSupport.pcOnly) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: Colors.red),
+              SizedBox(width: 8),
+              Expanded(child: Text('手机端不兼容提醒')),
+            ],
+          ),
+          content: Text(
+            '该 MOD 被标记为「仅限 PC 端」：\n\n${compat.platformReason}\n\n强行装入 SMAPI 手机版大概率会报错或无法加载，确定仍要继续下载吗？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消下载'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('仍要下载'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) return;
+    }
+
     final settings = widget.settingsService.settings;
     final displayTitle = _zhTitle ?? mod.name;
 
@@ -365,7 +400,43 @@ class _ModDetailPageState extends State<ModDetailPage> {
       return;
     }
 
-    // 3. 桌面端打开浏览器精准下载页
+    // 3. Windows 桌面端：使用内置 Edge WebView2 直接接管下载进下载管理队列
+    if (Platform.isWindows) {
+      final res = await Navigator.of(context).push<NexusWebViewResult>(
+        MaterialPageRoute(
+          builder: (_) => WindowsNexusWebViewPage(
+            mode: NexusWebViewMode.downloadIntercept,
+            initialUrl: mod.fileDownloadPageUrl(file.fileId),
+            title: '下载 · ${_zhFileNames[file.fileId] ?? file.name}',
+            fileId: file.fileId,
+          ),
+        ),
+      );
+      final interceptedUrl = res?.interceptedDownloadUrl;
+      if (interceptedUrl != null && interceptedUrl.isNotEmpty) {
+        widget.downloadManager.enqueueDirectUrlDownload(
+          mod: mod,
+          file: file,
+          downloadUrl: interceptedUrl,
+          displayModName: displayTitle,
+          cookieHeader: res?.cookieHeader,
+          userAgent: res?.userAgent,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已开始下载：${_zhFileNames[file.fileId] ?? file.name}'),
+            action: SnackBarAction(
+              label: '查看进度',
+              onPressed: _openDownloadManager,
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    // 4. 其他桌面端回退打开浏览器精准下载页
     final ok = await widget.installerService.openFreeDownloadPage(mod, file);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -382,7 +453,9 @@ class _ModDetailPageState extends State<ModDetailPage> {
   @override
   Widget build(BuildContext context) {
     final mod = _mod;
-    final compat = widget.compatService.lookup(widget.modId);
+    final compat = mod != null
+        ? widget.compatService.lookupForMod(mod)
+        : widget.compatService.lookup(widget.modId);
     final isFav = widget.settingsService.isFavorite(widget.modId);
     final isPremium = widget.settingsService.settings.isPremiumAccount;
 
@@ -451,84 +524,16 @@ class _ModDetailPageState extends State<ModDetailPage> {
         .where((f) => f.category.toUpperCase() == 'OLD_VERSION')
         .toList();
 
+    final isDesktopWide = MediaQuery.of(context).size.width >= 760;
+
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 920),
+        constraints: const BoxConstraints(maxWidth: 1020),
         child: ListView(
           padding: const EdgeInsets.fromLTRB(12, 6, 12, 28),
           children: [
-            // 1. 紧凑头部卡片
-            Card(
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (mod.pictureUrl.isNotEmpty)
-                    AspectRatio(
-                      aspectRatio: 16 / 8,
-                      child: CachedNetworkImage(
-                        imageUrl: mod.pictureUrl,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _zhTitle != null && _zhTitle != mod.name
-                              ? _zhTitle!
-                              : mod.name,
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
-                            fontSize: 16,
-                          ),
-                        ),
-                        if (_zhTitle != null && _zhTitle != mod.name) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            mod.name,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            CompatBadge(compat: compat, compact: true),
-                            _metaPill(
-                              ModCategoryGroup.translateRawCategory(
-                                mod.categoryName,
-                              ),
-                            ),
-                            _metaPill('作者: ${mod.author}'),
-                            if (mod.version.isNotEmpty)
-                              _metaPill('v${mod.version}'),
-                            _metaPill(
-                              '👍 ${StardewTheme.formatCount(mod.endorsements)} · ⬇️ ${StardewTheme.formatCount(mod.downloads)}',
-                            ),
-                            if (mod.updatedAt != null)
-                              Text(
-                                '更新 ${DateFormat('yyyy-MM-dd').format(mod.updatedAt!.toLocal())}',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: theme.colorScheme.outline,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            // 1. 头部卡片：桌面宽屏采用左图右文紧凑横幅（绝不霸屏），手机端保持紧凑竖排
+            _buildHeaderCard(context, mod, compat, isDesktopWide),
             const SizedBox(height: 8),
 
             // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置）
@@ -1031,6 +1036,233 @@ class _ModDetailPageState extends State<ModDetailPage> {
         borderRadius: BorderRadius.circular(12),
       ),
       child: Text(text, style: const TextStyle(fontSize: 11)),
+    );
+  }
+
+  Widget _buildHeaderCard(
+    BuildContext context,
+    NexusMod mod,
+    SmapiCompatibility compat,
+    bool isDesktopWide,
+  ) {
+    final theme = Theme.of(context);
+    final hasZhTitle = _zhTitle != null && _zhTitle != mod.name;
+
+    void openFullImage() {
+      if (mod.pictureUrl.isEmpty) return;
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => Dialog(
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            children: [
+              InteractiveViewer(
+                child: CachedNetworkImage(
+                  imageUrl: mod.pictureUrl,
+                  fit: BoxFit.contain,
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton.filledTonal(
+                  onPressed: () => Navigator.pop(ctx),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final platformBannerColor = switch (compat.platformSupport) {
+      ModPlatformSupport.pcAndAndroid => const Color(0xFF1B8A5A),
+      ModPlatformSupport.androidCaution => const Color(0xFFD97706),
+      ModPlatformSupport.pcOnly => const Color(0xFFC62828),
+    };
+
+    final infoContent = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          hasZhTitle ? _zhTitle! : mod.name,
+          style: theme.textTheme.titleMedium?.copyWith(
+            fontWeight: FontWeight.w800,
+            fontSize: isDesktopWide ? 17 : 15.5,
+          ),
+        ),
+        if (hasZhTitle) ...[
+          const SizedBox(height: 2),
+          Text(
+            mod.name,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              fontSize: 11.5,
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            CompatBadge(compat: compat, compact: true),
+            PlatformSupportBadge(compat: compat, compact: false),
+            _metaPill(
+              ModCategoryGroup.translateRawCategory(mod.categoryName),
+            ),
+            _metaPill('作者: ${mod.author}'),
+            if (mod.version.isNotEmpty) _metaPill('v${mod.version}'),
+            _metaPill(
+              '👍 ${StardewTheme.formatCount(mod.endorsements)} · ⬇️ ${StardewTheme.formatCount(mod.downloads)}',
+            ),
+            if (mod.updatedAt != null)
+              Text(
+                '更新 ${DateFormat('yyyy-MM-dd').format(mod.updatedAt!.toLocal())}',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: theme.colorScheme.outline,
+                ),
+              ),
+          ],
+        ),
+        if (compat.platformReason.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+            decoration: BoxDecoration(
+              color: platformBannerColor.withValues(alpha: 0.09),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: platformBannerColor.withValues(alpha: 0.25),
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  compat.platformSupport == ModPlatformSupport.pcOnly
+                      ? Icons.desktop_windows_rounded
+                      : (compat.platformSupport ==
+                              ModPlatformSupport.androidCaution
+                          ? Icons.info_outline_rounded
+                          : Icons.check_circle_outline_rounded),
+                  size: 14,
+                  color: platformBannerColor,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    compat.platformReason,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.35,
+                      color: platformBannerColor,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+
+    if (isDesktopWide) {
+      return Card(
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (mod.pictureUrl.isNotEmpty) ...[
+                GestureDetector(
+                  onTap: openFullImage,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: SizedBox(
+                        width: 268,
+                        height: 158,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            CachedNetworkImage(
+                              imageUrl: mod.pictureUrl,
+                              fit: BoxFit.cover,
+                            ),
+                            Positioned(
+                              right: 6,
+                              bottom: 6,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.zoom_in_rounded,
+                                        size: 12, color: Colors.white),
+                                    SizedBox(width: 2),
+                                    Text(
+                                      '大图',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+              ],
+              Expanded(child: infoContent),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (mod.pictureUrl.isNotEmpty)
+            GestureDetector(
+              onTap: openFullImage,
+              child: AspectRatio(
+                aspectRatio: 16 / 8,
+                child: CachedNetworkImage(
+                  imageUrl: mod.pictureUrl,
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: infoContent,
+          ),
+        ],
+      ),
     );
   }
 

@@ -1,0 +1,526 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_windows/webview_windows.dart';
+import '../../services/app_log_service.dart';
+import 'nexus_webview_page.dart';
+
+/// Windows 桌面端内置 Edge WebView2 网页容器
+/// 解决桌面端跳外部浏览器登录返不回来的问题：
+/// 1. 使用持久化 AppData/webview2_data 目录，重启不丢登录 Cookie；
+/// 2. 登录完成后自动识别账号名与会员身份并关闭返回；
+/// 3. 免费下载模式支持直接拦截下载直链并交给应用内下载管理队列。
+class WindowsNexusWebViewPage extends StatefulWidget {
+  const WindowsNexusWebViewPage({
+    super.key,
+    required this.mode,
+    required this.initialUrl,
+    required this.title,
+    this.fileId,
+  });
+
+  final NexusWebViewMode mode;
+  final String initialUrl;
+  final String title;
+  final int? fileId;
+
+  static bool _envInitialized = false;
+
+  /// 全局一次性初始化持久化 WebView2 环境目录
+  static Future<void> ensureEnvironmentInitialized() async {
+    if (!Platform.isWindows || _envInitialized) return;
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final dataDir = Directory(p.join(supportDir.path, 'webview2_data'));
+      if (!await dataDir.exists()) {
+        await dataDir.create(recursive: true);
+      }
+      await WebviewController.initializeEnvironment(
+        userDataPath: dataDir.path,
+      );
+      _envInitialized = true;
+    } catch (e) {
+      // 如果已被初始化过则忽略异常
+      _envInitialized = true;
+      AppLogService.instance.warn('WebView2', '初始化环境提示：$e');
+    }
+  }
+
+  @override
+  State<WindowsNexusWebViewPage> createState() =>
+      _WindowsNexusWebViewPageState();
+}
+
+class _WindowsNexusWebViewPageState extends State<WindowsNexusWebViewPage> {
+  final WebviewController _controller = WebviewController();
+  final List<StreamSubscription<dynamic>> _subs = [];
+
+  bool _initializing = true;
+  bool _loading = true;
+  bool _returned = false;
+  String? _initError;
+  String _currentUrl = '';
+  String _statusTip = '正在加载 Nexus Mods 页面...';
+
+  @override
+  void initState() {
+    super.initState();
+    _initWebView();
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    if (_controller.value.isInitialized) {
+      _controller.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _initWebView() async {
+    try {
+      final version = await WebviewController.getWebViewVersion();
+      if (version == null || version.isEmpty) {
+        if (!mounted) return;
+        setState(() {
+          _initializing = false;
+          _initError =
+              '当前 Windows 系统尚未安装 Microsoft Edge WebView2 运行时，无法打开内置网页。';
+        });
+        return;
+      }
+
+      await WindowsNexusWebViewPage.ensureEnvironmentInitialized();
+      await _controller.initialize();
+      await _controller.setPopupWindowPolicy(
+        WebviewPopupWindowPolicy.sameWindow,
+      );
+
+      _subs.add(
+        _controller.url.listen((url) {
+          if (!mounted) return;
+          _currentUrl = url;
+          setState(() {});
+          _onUrlChanged(url);
+        }),
+      );
+
+      _subs.add(
+        _controller.loadingState.listen((state) {
+          if (!mounted) return;
+          setState(() => _loading = state == LoadingState.loading);
+          if (state == LoadingState.navigationCompleted) {
+            _onNavigationCompleted();
+          }
+        }),
+      );
+
+      _subs.add(
+        _controller.webMessage.listen((msg) {
+          _handleWebMessage(msg);
+        }),
+      );
+
+      await _controller.loadUrl(widget.initialUrl);
+      if (mounted) {
+        setState(() {
+          _initializing = false;
+          _statusTip = widget.mode == NexusWebViewMode.login
+              ? '请直接在此窗口输入 N 网邮箱/用户名与密码登录，登完会自动返回'
+              : '正在自动获取下载直链；如出现真人验证，请点击验证即可开始下载';
+        });
+      }
+    } catch (e) {
+      AppLogService.instance.error('WebView2', 'Windows 内置网页初始化失败：$e');
+      if (!mounted) return;
+      setState(() {
+        _initializing = false;
+        _initError = '内置网页启动失败：$e';
+      });
+    }
+  }
+
+  void _onUrlChanged(String url) {
+    if (_returned) return;
+    if (widget.mode == NexusWebViewMode.downloadIntercept &&
+        NexusWebViewPage.isNexusDownloadUrl(url)) {
+      _finishWithDownload(url: url);
+    }
+  }
+
+  Future<void> _onNavigationCompleted() async {
+    if (_returned || !_controller.value.isInitialized) return;
+    final lower = _currentUrl.toLowerCase();
+
+    if (widget.mode == NexusWebViewMode.login) {
+      // 离开登录表单页后，自动检查账号登录状态与用户名
+      final onLoginForm =
+          lower.contains('/auth/sign_in') || lower.contains('/login');
+      if (!onLoginForm && lower.contains('nexusmods.com')) {
+        await Future.delayed(const Duration(milliseconds: 700));
+        if (!mounted || _returned) return;
+        await _probeLoginState(autoReturn: true);
+      }
+      return;
+    }
+
+    // 下载接管模式：自动检测是否遇到 CF 验证，未遇到则直接同源申请下载直链并定位按钮
+    if (widget.mode == NexusWebViewMode.downloadIntercept &&
+        lower.contains('nexusmods.com')) {
+      await _tryFetchOrHookDownload();
+    }
+  }
+
+  /// 通过页面内同源脚本检测 N 网登录状态与真实用户名
+  Future<void> _probeLoginState({required bool autoReturn}) async {
+    if (_returned || !_controller.value.isInitialized) return;
+    try {
+      final res = await _controller.executeScript(r'''
+        (function() {
+          try {
+            const url = location.href.toLowerCase();
+            if (url.includes('/auth/sign_in') || url.includes('/login')) {
+              return { loggedIn: false };
+            }
+            const html = document.documentElement ? document.documentElement.innerHTML : '';
+            const selectors = [
+              'a[href*="/users/myaccount"]',
+              'a[href*="/profile/"]',
+              '[data-testid="user-menu"]',
+              'button[aria-label*="profile" i]',
+              'img[alt*="avatar" i]',
+              '#user-profile-menu'
+            ];
+            let foundNode = null;
+            for (const sel of selectors) {
+              const el = document.querySelector(sel);
+              if (el) { foundNode = el; break; }
+            }
+            const hasSession = document.cookie.includes('nexusmods_session') ||
+              document.cookie.includes('sid_develop') ||
+              html.includes('users/myaccount') ||
+              html.includes('sign_out') ||
+              !!foundNode;
+            if (!hasSession) {
+              return { loggedIn: false };
+            }
+            let username = '';
+            const profileLinks = document.querySelectorAll('a[href*="/profile/"]');
+            for (const a of profileLinks) {
+              const m = (a.getAttribute('href') || '').match(/\/profile\/([^\/?#]+)/i);
+              if (m && m[1] && m[1].toLowerCase() !== 'edit') {
+                username = decodeURIComponent(m[1]);
+                break;
+              }
+            }
+            if (!username) {
+              const titleEl = document.querySelector('.user-profile-menu .username, [data-testid="username"]');
+              if (titleEl) username = (titleEl.textContent || '').trim();
+            }
+            return {
+              loggedIn: true,
+              username: username,
+              cookie: document.cookie || '',
+              ua: navigator.userAgent || ''
+            };
+          } catch (e) {
+            return { loggedIn: false, error: String(e) };
+          }
+        })();
+      ''');
+
+      if (res is Map && res['loggedIn'] == true) {
+        final uname = (res['username'] ?? '').toString().trim();
+        _finish(
+          NexusWebViewResult(
+            loggedIn: true,
+            username: uname.isNotEmpty ? uname : null,
+            cookieHeader: (res['cookie'] ?? '').toString(),
+            userAgent: (res['ua'] ?? '').toString(),
+          ),
+        );
+      } else if (!autoReturn && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('尚未检测到 N 网登录状态，请先完成登录再点击同步。')),
+        );
+      }
+    } catch (e) {
+      AppLogService.instance.warn('WebView2', '检测登录态异常：$e');
+    }
+  }
+
+  /// 在下载页尝试同源直接取下载直链，同时监听页面上的慢速下载按钮点击
+  Future<void> _tryFetchOrHookDownload() async {
+    final fid = widget.fileId;
+    if (fid == null || fid <= 0) return;
+
+    await _controller.executeScript('''
+      (function() {
+        if (window.__stardewNwHooked) return;
+        window.__stardewNwHooked = true;
+
+        function post(obj) {
+          try {
+            if (window.chrome && window.chrome.webview) {
+              window.chrome.webview.postMessage(JSON.stringify(obj));
+            }
+          } catch (_) {}
+        }
+
+        // 1. 先检查是否遇到 Cloudflare 真人验证
+        const title = (document.title || '').toLowerCase();
+        const hasCf = title.includes('just a moment') ||
+          !!document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+          !!document.getElementById('challenge-running');
+        if (hasCf) {
+          post({ type: 'status', msg: '检测到安全真人验证，请点击勾选验证框，完成后将自动接管下载' });
+          return;
+        }
+
+        // 2. 尝试直接同源申请下载直链（已登录且无验证时直接秒下）
+        fetch('/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
+          body: 'fid=$fid&game_id=1303'
+        }).then(r => r.text()).then(txt => {
+          try {
+            const j = JSON.parse(txt);
+            if (j && j.url && j.url.startsWith('http')) {
+              post({
+                type: 'download_url',
+                url: j.url,
+                cookie: document.cookie || '',
+                ua: navigator.userAgent || ''
+              });
+              return;
+            }
+          } catch (_) {}
+          // 若需页面手动点 Slow Download，则自动滚动定位到下载组件
+          const dlComp = document.querySelector('mod-file-download, #slowDownloadButton, .mod-file-download');
+          if (dlComp) {
+            dlComp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          post({ type: 'status', msg: '请点击下方「Slow Download」按钮，系统将自动接管进下载管理' });
+        }).catch(() => {});
+
+        // 3. 拦截页面点击 Slow Download 后异步返回的直链
+        const origFetch = window.fetch;
+        window.fetch = async function(...args) {
+          const resp = await origFetch.apply(this, args);
+          try {
+            const reqUrl = String(args[0] || '');
+            if (reqUrl.includes('GenerateDownloadUrl')) {
+              const cloned = resp.clone();
+              const txt = await cloned.text();
+              const j = JSON.parse(txt);
+              if (j && j.url && j.url.startsWith('http')) {
+                post({
+                  type: 'download_url',
+                  url: j.url,
+                  cookie: document.cookie || '',
+                  ua: navigator.userAgent || ''
+                });
+              }
+            }
+          } catch (_) {}
+          return resp;
+        };
+      })();
+    ''');
+  }
+
+  void _handleWebMessage(dynamic raw) {
+    if (_returned) return;
+    try {
+      final map = raw is String ? jsonDecode(raw) : raw;
+      if (map is! Map) return;
+      final type = map['type']?.toString();
+      if (type == 'download_url') {
+        final url = (map['url'] ?? '').toString();
+        if (url.startsWith('http')) {
+          _finishWithDownload(
+            url: url,
+            cookie: (map['cookie'] ?? '').toString(),
+            ua: (map['ua'] ?? '').toString(),
+          );
+        }
+      } else if (type == 'status' && mounted) {
+        setState(() => _statusTip = (map['msg'] ?? _statusTip).toString());
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _finishWithDownload({
+    required String url,
+    String? cookie,
+    String? ua,
+  }) async {
+    String finalCookie = cookie ?? '';
+    String finalUa = ua ?? '';
+    if (finalCookie.isEmpty && _controller.value.isInitialized) {
+      try {
+        final res = await _controller.executeScript(
+          '({ cookie: document.cookie || "", ua: navigator.userAgent || "" })',
+        );
+        if (res is Map) {
+          finalCookie = (res['cookie'] ?? '').toString();
+          finalUa = (res['ua'] ?? '').toString();
+        }
+      } catch (_) {}
+    }
+    _finish(
+      NexusWebViewResult(
+        interceptedDownloadUrl: url,
+        cookieHeader: finalCookie.isNotEmpty ? finalCookie : null,
+        userAgent: finalUa.isNotEmpty ? finalUa : null,
+      ),
+    );
+  }
+
+  void _finish(NexusWebViewResult result) {
+    if (_returned) return;
+    _returned = true;
+    if (mounted) {
+      Navigator.of(context).pop(result);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.title),
+        actions: [
+          if (widget.mode == NexusWebViewMode.login)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: FilledButton.tonalIcon(
+                onPressed: () => _probeLoginState(autoReturn: false),
+                icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+                label: const Text('已登录，立即同步'),
+              ),
+            ),
+          IconButton(
+            tooltip: '刷新页面',
+            icon: const Icon(Icons.refresh_rounded, size: 19),
+            onPressed: _controller.value.isInitialized
+                ? () => _controller.reload()
+                : null,
+          ),
+          IconButton(
+            tooltip: '使用系统浏览器打开',
+            icon: const Icon(Icons.open_in_new_rounded, size: 19),
+            onPressed: () => launchUrl(
+              Uri.parse(_currentUrl.isNotEmpty ? _currentUrl : widget.initialUrl),
+              mode: LaunchMode.externalApplication,
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 15,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _statusTip,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                if (_loading)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _initializing
+                ? const Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(),
+                        SizedBox(height: 12),
+                        Text('正在启动内置 Edge WebView2 登录组件...'),
+                      ],
+                    ),
+                  )
+                : _initError != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.web_asset_off_rounded,
+                                size: 48,
+                                color: Colors.orange,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                _initError!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(height: 1.5),
+                              ),
+                              const SizedBox(height: 16),
+                              Wrap(
+                                spacing: 10,
+                                children: [
+                                  FilledButton.icon(
+                                    onPressed: () => launchUrl(
+                                      Uri.parse(
+                                        'https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/',
+                                      ),
+                                      mode: LaunchMode.externalApplication,
+                                    ),
+                                    icon: const Icon(Icons.download_rounded,
+                                        size: 16),
+                                    label: const Text('安装 WebView2 运行时'),
+                                  ),
+                                  OutlinedButton.icon(
+                                    onPressed: () => launchUrl(
+                                      Uri.parse(widget.initialUrl),
+                                      mode: LaunchMode.externalApplication,
+                                    ),
+                                    icon: const Icon(Icons.open_in_new_rounded,
+                                        size: 16),
+                                    label: const Text('改用外部浏览器打开'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : Webview(_controller),
+          ),
+        ],
+      ),
+    );
+  }
+}

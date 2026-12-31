@@ -8,6 +8,7 @@ import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
 import '../../services/translation_service.dart';
+import 'feedback_page.dart';
 
 /// 独立「设置」子页面（从「我的 → 设置」进入）
 /// 收纳：SMAPI / Windows 目录适配、翻译与显示偏好、18+ 认证、网络代理、数据缓存维护
@@ -251,7 +252,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                                 content: Text(
                                   Platform.isAndroid
                                       ? '安装包已下载完成，正在拉起系统覆盖安装...'
-                                      : '新版绿色压缩包已下载至 ${savedFile.path}，解压覆盖即可升级！',
+                                      : '新版已下载（${savedFile.path}），正在自动更新并重启，或解压覆盖即可！',
                                 ),
                                 duration: const Duration(seconds: 5),
                               ),
@@ -518,10 +519,10 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                           ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
-                            title: const Text('SMAPI 官方兼容性数据库'),
+                            title: const Text('SMAPI 1.6 与手机端兼容库'),
                             subtitle: Text(
                               widget.compatService.isLoaded
-                                  ? '已加载 ${widget.compatService.totalEntries} 条官方兼容性记录'
+                                  ? '已加载 ${widget.compatService.totalEntries} 条官方 1.6 记录 · ${widget.compatService.androidTrackedEntries} 条安卓社区实测'
                                   : '尚未加载，请检查网络后点击同步',
                             ),
                             trailing: OutlinedButton(
@@ -579,14 +580,13 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                           ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
-                            leading: CircleAvatar(
-                              radius: 17,
-                              backgroundColor:
-                                  theme.colorScheme.primaryContainer,
-                              child: Icon(
-                                Icons.system_update_rounded,
-                                size: 18,
-                                color: theme.colorScheme.primary,
+                            leading: ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: Image.asset(
+                                'assets/icon/app_icon.png',
+                                width: 34,
+                                height: 34,
+                                fit: BoxFit.cover,
                               ),
                             ),
                             title: const Text(
@@ -594,7 +594,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                               style: TextStyle(fontWeight: FontWeight.w700),
                             ),
                             subtitle: const Text(
-                              '当前版本 v${AppUpdateService.currentVersion} · GitHub Releases 自动检测',
+                              '星露谷NW v${AppUpdateService.currentVersion} · 自动检测并升级新版',
                             ),
                             trailing: FilledButton.tonal(
                               onPressed:
@@ -608,6 +608,32 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                                       ),
                                     )
                                   : const Text('检查更新'),
+                            ),
+                          ),
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              radius: 17,
+                              backgroundColor:
+                                  Colors.teal.withValues(alpha: 0.16),
+                              child: Icon(
+                                Icons.bug_report_outlined,
+                                size: 18,
+                                color: Colors.teal.shade700,
+                              ),
+                            ),
+                            title: const Text('反馈 Bug 与建议'),
+                            subtitle: const Text('软件内直接提交反馈，无需注册账号'),
+                            trailing: const Icon(Icons.chevron_right_rounded,
+                                size: 18),
+                            onTap: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => FeedbackPage(
+                                  settingsService: widget.settingsService,
+                                  dio: widget.apiService.dio,
+                                ),
+                              ),
                             ),
                           ),
                           ListTile(

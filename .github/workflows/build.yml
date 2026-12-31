@@ -37,7 +37,11 @@ jobs:
           flutter test
 
       - name: Build Windows Release
-        run: flutter build windows --release
+        env:
+          FEISHU_FEEDBACK_WEBHOOK: ${{ secrets.FEISHU_FEEDBACK_WEBHOOK }}
+        shell: pwsh
+        run: |
+          flutter build windows --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$env:FEISHU_FEEDBACK_WEBHOOK"
 
       - name: Bundle VC++ runtime DLLs & Package Portable ZIP
         shell: pwsh
@@ -56,12 +60,11 @@ jobs:
             }
           }
 
-          # 写入中文使用说明
           @"
           星露谷NW (StardewNW) Windows 绿色版
           ====================================
           1. 请先将整个压缩包完整解压到任意文件夹（不要在压缩包内直接双击运行）。
-          2. 双击 stardew_nw.exe 即可启动使用。
+          2. 双击 stardew_nw.exe 即可启动使用，升级新版时直接覆盖解压即可，数据存于系统 AppData 绝不丢失。
           3. 在「本地模组」中可一键自动检测 Steam/GOG 星露谷 Mods 目录。
           "@ | Out-File -FilePath "$bundleDir/使用说明.txt" -Encoding utf8
 
@@ -99,8 +102,27 @@ jobs:
       - name: Use official Gradle distribution on CI
         run: sed -i 's|mirrors.cloud.tencent.com/gradle|services.gradle.org/distributions|g' android/gradle/wrapper/gradle-wrapper.properties
 
+      - name: Configure Android Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/stardew_nw_release.jks
+            printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=stardew_nw_release.jks\n" \
+              "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
+            echo "Release signing keystore configured successfully."
+          else
+            echo "Warning: ANDROID_KEYSTORE_BASE64 secret not set, falling back to debug signing."
+          fi
+
       - name: Build Android Release APK
-        run: flutter build apk --release
+        env:
+          FEISHU_FEEDBACK_WEBHOOK: ${{ secrets.FEISHU_FEEDBACK_WEBHOOK }}
+        run: |
+          flutter build apk --release --dart-define="FEISHU_FEEDBACK_WEBHOOK=$FEISHU_FEEDBACK_WEBHOOK"
 
       - name: Prepare APK artifact
         run: |

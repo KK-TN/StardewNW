@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'android_storage_service.dart';
+import 'app_log_service.dart';
 
 /// 应用版本更新信息模型
 class AppReleaseInfo {
@@ -26,10 +27,14 @@ class AppReleaseInfo {
 }
 
 /// 应用内检查更新与下载安装服务（直连 GitHub Releases: KK-TN/StardewNW）
+/// 具备双通道容灾：优先 GitHub REST API；若公共代理节点触发 403 API 限流，
+/// 自动无感降级到 `releases/latest` 网页 302 重定向解析，永不限流！
 class AppUpdateService {
-  static const String currentVersion = '1.5.0';
+  static const String currentVersion = '1.6.0';
   static const String latestReleaseApi =
       'https://api.github.com/repos/KK-TN/StardewNW/releases/latest';
+  static const String latestReleasePage =
+      'https://github.com/KK-TN/StardewNW/releases/latest';
 
   final Dio _dio;
 
@@ -37,6 +42,15 @@ class AppUpdateService {
 
   /// 向 GitHub Releases 检查是否存在新版本
   Future<AppReleaseInfo> checkForUpdate() async {
+    try {
+      return await _checkViaGitHubApi();
+    } catch (e) {
+      AppLogService.instance.warn('Update', 'GitHub API 检查失败，尝试降级重定向检测：$e');
+      return await _checkViaWebRedirect();
+    }
+  }
+
+  Future<AppReleaseInfo> _checkViaGitHubApi() async {
     final resp = await _dio.get(
       latestReleaseApi,
       options: Options(
@@ -44,7 +58,7 @@ class AppUpdateService {
           'Accept': 'application/vnd.github+json',
           'User-Agent': 'StardewNW/$currentVersion',
         },
-        receiveTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 12),
       ),
     );
     final data = resp.data;
@@ -86,6 +100,45 @@ class AppUpdateService {
       hasUpdate: _isVersionNewer(latest, currentVersion),
       releaseNotes: notes,
       htmlUrl: htmlUrl,
+      downloadUrl: downloadUrl,
+      assetName: assetName,
+    );
+  }
+
+  /// 零限流兜底：解析 https://github.com/KK-TN/StardewNW/releases/latest 的 302 跳转目标 tag
+  Future<AppReleaseInfo> _checkViaWebRedirect() async {
+    final resp = await _dio.get<String>(
+      latestReleasePage,
+      options: Options(
+        followRedirects: false,
+        validateStatus: (code) => code != null && code < 400,
+        headers: {'User-Agent': 'StardewNW/$currentVersion'},
+        receiveTimeout: const Duration(seconds: 12),
+      ),
+    );
+    final loc = resp.headers.value('location') ?? resp.realUri.toString();
+    final m = RegExp(r'/releases/tag/v?([0-9]+\.[0-9]+\.[0-9]+)')
+        .firstMatch(loc);
+    if (m == null) {
+      throw Exception('无法解析最新版本标签，请稍后重试或检查网络代理。');
+    }
+    final latest = m.group(1)!;
+    final tag = 'v$latest';
+    final isAndroid = Platform.isAndroid;
+    final isWindows = Platform.isWindows;
+    final assetName = isAndroid
+        ? 'StardewNW-Android.apk'
+        : (isWindows ? 'StardewNW-Windows-x64.zip' : null);
+    final downloadUrl = assetName != null
+        ? 'https://github.com/KK-TN/StardewNW/releases/download/$tag/$assetName'
+        : null;
+
+    return AppReleaseInfo(
+      latestVersion: latest,
+      currentVersion: currentVersion,
+      hasUpdate: _isVersionNewer(latest, currentVersion),
+      releaseNotes: '已检测到新版本 $tag（可在发布页查看完整更新说明）。',
+      htmlUrl: 'https://github.com/KK-TN/StardewNW/releases/tag/$tag',
       downloadUrl: downloadUrl,
       assetName: assetName,
     );
@@ -137,13 +190,72 @@ class AppUpdateService {
     if (Platform.isAndroid) {
       await AndroidStorageService.installApk(savePath);
     } else if (Platform.isWindows) {
-      // Windows 下载完成后自动打开资源管理器并选中新版绿色压缩包
-      await Process.start('explorer.exe', ['/select,', savePath]);
+      final applied = await _tryWindowsInPlaceSelfUpdate(savePath);
+      if (!applied) {
+        await Process.start('explorer.exe', ['/select,', savePath]);
+      }
     }
     return File(savePath);
   }
 
-  /// 语义化版本号对比（如 1.5.0 > 1.4.1 返回 true）
+  /// Windows 端自动原地覆盖升级：
+  /// 若当前程序目录可写，则在临时目录生成静默升级脚本，退出当前旧进程后自动解压覆盖并重启新版；
+  /// 若在只读受保护目录，则优雅回退打开资源管理器选中新版 ZIP。
+  Future<bool> _tryWindowsInPlaceSelfUpdate(String zipPath) async {
+    try {
+      final exePath = Platform.resolvedExecutable;
+      final appDir = p.dirname(exePath);
+      final exeName = p.basename(exePath);
+      // 检查是否处于普通运行的绿色版目录且具备写权限
+      if (!exeName.toLowerCase().endsWith('.exe') ||
+          exeName.toLowerCase() == 'flutter_tester.exe') {
+        return false;
+      }
+      final probe = File(p.join(appDir, '.stardewnw_update_probe'));
+      await probe.writeAsString('ok');
+      await probe.delete();
+
+      final tempDir = await getTemporaryDirectory();
+      final scriptFile = File(p.join(tempDir.path, 'stardewnw_updater.ps1'));
+      final safeZip = zipPath.replaceAll("'", "''");
+      final safeDir = appDir.replaceAll("'", "''");
+      final safeExe = exePath.replaceAll("'", "''");
+
+      final psScript = '''
+Start-Sleep -Seconds 2
+try {
+  Expand-Archive -LiteralPath '$safeZip' -DestinationPath '$safeDir' -Force
+  Start-Process -FilePath '$safeExe'
+} catch {
+  Start-Process explorer.exe -ArgumentList '/select,"$zipPath"'
+}
+Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+''';
+      await scriptFile.writeAsString(psScript);
+
+      await Process.start(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          scriptFile.path,
+        ],
+        mode: ProcessStartMode.detached,
+      );
+      // 延迟 400ms 让 UI 完成收尾后退出旧程序释放文件锁
+      Future.delayed(const Duration(milliseconds: 400), () => exit(0));
+      return true;
+    } catch (e) {
+      AppLogService.instance.warn('Update', 'Windows 自动原地更新回退手动模式：$e');
+      return false;
+    }
+  }
+
+  /// 语义化版本号对比（如 1.6.0 > 1.5.0 返回 true）
   static bool isVersionNewer(String latest, String current) =>
       _isVersionNewer(latest, current);
 

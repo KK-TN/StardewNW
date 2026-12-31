@@ -52,3 +52,9 @@ app.*.map.json
 /web_preview/
 /dist/
 /artifacts/
+
+# Android 正式发布签名证书与密钥配置（严禁提交至公开仓库）
+/keystore/
+/android/key.properties
+*.jks
+*.keystore

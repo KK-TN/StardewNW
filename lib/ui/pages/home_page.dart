@@ -264,16 +264,13 @@ class _HomePageState extends State<HomePage> {
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Column(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Icon(
-                        Icons.eco_rounded,
-                        color: Theme.of(context).colorScheme.primary,
-                        size: 26,
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Image.asset(
+                        'assets/icon/app_icon.png',
+                        width: 42,
+                        height: 42,
+                        fit: BoxFit.cover,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -508,11 +505,11 @@ class _HomePageState extends State<HomePage> {
                                               ? 4
                                               : (w >= 580 ? 3 : 2)));
                                   ratio = w >= 1220
-                                      ? 0.86
-                                      : (w >= 820 ? 0.84 : 0.78);
+                                      ? 0.82
+                                      : (w >= 820 ? 0.80 : 0.74);
                                 } else {
                                   crossCount = w >= 860 ? 3 : 2;
-                                  ratio = w < 600 ? 0.72 : 0.80;
+                                  ratio = w < 600 ? 0.68 : 0.76;
                                 }
                                 return GridView.builder(
                                   controller: _scrollController,
@@ -544,7 +541,7 @@ class _HomePageState extends State<HomePage> {
                                     return ModCard(
                                       mod: mod,
                                       compat: widget.compatService
-                                          .lookup(mod.modId),
+                                          .lookupForMod(mod),
                                       translationService:
                                           widget.translationService,
                                       autoTranslate: settings.autoTranslate,
