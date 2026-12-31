@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'android_storage_service.dart';
@@ -26,27 +27,54 @@ class AppReleaseInfo {
   final String? assetName;
 }
 
-/// 应用内检查更新与下载安装服务（直连 GitHub Releases: KK-TN/StardewNW）
+/// 全局应用内检查更新与下载安装服务（支持后台静默检测 + 三级红点状态广播）
 /// 具备双通道容灾：优先 GitHub REST API；若公共代理节点触发 403 API 限流，
 /// 自动无感降级到 `releases/latest` 网页 302 重定向解析，永不限流！
-class AppUpdateService {
-  static const String currentVersion = '1.7.0';
+class AppUpdateService extends ChangeNotifier {
+  static const String currentVersion = '1.8.0';
   static const String latestReleaseApi =
       'https://api.github.com/repos/KK-TN/StardewNW/releases/latest';
   static const String latestReleasePage =
       'https://github.com/KK-TN/StardewNW/releases/latest';
 
   final Dio _dio;
+  AppReleaseInfo? _latestRelease;
+  bool _checking = false;
 
   AppUpdateService(this._dio);
 
-  /// 向 GitHub Releases 检查是否存在新版本
-  Future<AppReleaseInfo> checkForUpdate() async {
+  AppReleaseInfo? get latestRelease => _latestRelease;
+  bool get isChecking => _checking;
+
+  /// 是否检测到可升级的新版本（用于驱动「我的 → 设置 → 检查更新」三级小红点）
+  bool get hasAvailableUpdate => _latestRelease?.hasUpdate == true;
+
+  /// 启动后后台静默检查一次更新（不阻塞 UI、不强弹窗、失败静默忽略）
+  Future<void> checkInBackground() async {
     try {
-      return await _checkViaGitHubApi();
-    } catch (e) {
-      AppLogService.instance.warn('Update', 'GitHub API 检查失败，尝试降级重定向检测：$e');
-      return await _checkViaWebRedirect();
+      await checkForUpdate();
+    } catch (_) {
+      // 静默检查失败不打扰用户
+    }
+  }
+
+  /// 向 GitHub Releases 检查是否存在新版本，并广播更新红点状态
+  Future<AppReleaseInfo> checkForUpdate() async {
+    _checking = true;
+    notifyListeners();
+    try {
+      AppReleaseInfo info;
+      try {
+        info = await _checkViaGitHubApi();
+      } catch (e) {
+        AppLogService.instance.warn('Update', 'GitHub API 检查失败，尝试降级重定向检测：$e');
+        info = await _checkViaWebRedirect();
+      }
+      _latestRelease = info;
+      return info;
+    } finally {
+      _checking = false;
+      notifyListeners();
     }
   }
 
@@ -144,7 +172,7 @@ class AppUpdateService {
     );
   }
 
-  /// 在软件内直接下载最新安装包（带进度回调）；Android 下载完自动拉起系统覆盖安装
+  /// 在软件内直接下载最新安装包（带进度回调）；Android 下载完自动拉起系统覆盖安装，Windows 自动原地更新
   Future<File> downloadAndApplyUpdate({
     required AppReleaseInfo release,
     required void Function(double progress) onProgress,
@@ -206,7 +234,6 @@ class AppUpdateService {
       final exePath = Platform.resolvedExecutable;
       final appDir = p.dirname(exePath);
       final exeName = p.basename(exePath);
-      // 检查是否处于普通运行的绿色版目录且具备写权限
       if (!exeName.toLowerCase().endsWith('.exe') ||
           exeName.toLowerCase() == 'flutter_tester.exe') {
         return false;
@@ -246,7 +273,6 @@ Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction Silen
         ],
         mode: ProcessStartMode.detached,
       );
-      // 延迟 400ms 让 UI 完成收尾后退出旧程序释放文件锁
       Future.delayed(const Duration(milliseconds: 400), () => exit(0));
       return true;
     } catch (e) {
@@ -255,7 +281,7 @@ Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction Silen
     }
   }
 
-  /// 语义化版本号对比（如 1.6.0 > 1.5.0 返回 true）
+  /// 语义化版本号对比（如 1.8.0 > 1.7.0 返回 true）
   static bool isVersionNewer(String latest, String current) =>
       _isVersionNewer(latest, current);
 

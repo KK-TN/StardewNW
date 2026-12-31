@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
 import '../../services/account_sync_service.dart';
+import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
@@ -25,6 +26,7 @@ class HomePage extends StatefulWidget {
     required this.installerService,
     required this.downloadManager,
     required this.accountSyncService,
+    required this.updateService,
   });
 
   final SettingsService settingsService;
@@ -34,6 +36,7 @@ class HomePage extends StatefulWidget {
   final ModInstallerService installerService;
   final DownloadManagerService downloadManager;
   final AccountSyncService accountSyncService;
+  final AppUpdateService updateService;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -63,6 +66,7 @@ class _HomePageState extends State<HomePage> {
     widget.settingsService.addListener(_onServiceChanged);
     widget.compatService.addListener(_onServiceChanged);
     widget.downloadManager.addListener(_onServiceChanged);
+    widget.updateService.addListener(_onServiceChanged);
     _fetchFirstPage();
   }
 
@@ -73,6 +77,7 @@ class _HomePageState extends State<HomePage> {
     widget.settingsService.removeListener(_onServiceChanged);
     widget.compatService.removeListener(_onServiceChanged);
     widget.downloadManager.removeListener(_onServiceChanged);
+    widget.updateService.removeListener(_onServiceChanged);
     super.dispose();
   }
 
@@ -225,6 +230,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final isWide = MediaQuery.of(context).size.width >= 840;
     final activeDownloads = widget.downloadManager.downloadingCount;
+    final hasUpdate = widget.updateService.hasAvailableUpdate;
 
     final body = IndexedStack(
       index: _navIndex,
@@ -246,15 +252,28 @@ class _HomePageState extends State<HomePage> {
           installerService: widget.installerService,
           downloadManager: widget.downloadManager,
           accountSyncService: widget.accountSyncService,
+          updateService: widget.updateService,
         ),
       ],
     );
 
-    Widget profileIcon(IconData icon) => Badge(
-          isLabelVisible: activeDownloads > 0,
+    Widget profileIcon(IconData icon) {
+      if (activeDownloads > 0) {
+        return Badge(
+          isLabelVisible: true,
           label: Text('$activeDownloads'),
           child: Icon(icon),
         );
+      }
+      if (hasUpdate) {
+        return Badge(
+          smallSize: 8,
+          backgroundColor: Colors.redAccent,
+          child: Icon(icon),
+        );
+      }
+      return Icon(icon);
+    }
 
     if (isWide) {
       return Scaffold(

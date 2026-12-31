@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../models/mod_models.dart';
 import '../../services/account_sync_service.dart';
+import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
@@ -32,6 +33,7 @@ class ProfilePage extends StatefulWidget {
     required this.installerService,
     required this.downloadManager,
     required this.accountSyncService,
+    required this.updateService,
   });
 
   final SettingsService settingsService;
@@ -41,6 +43,7 @@ class ProfilePage extends StatefulWidget {
   final ModInstallerService installerService;
   final DownloadManagerService downloadManager;
   final AccountSyncService accountSyncService;
+  final AppUpdateService updateService;
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();
@@ -124,6 +127,7 @@ class _ProfilePageState extends State<ProfilePage> {
           compatService: widget.compatService,
           translationService: widget.translationService,
           installerService: widget.installerService,
+          updateService: widget.updateService,
         ),
       ),
     );
@@ -357,6 +361,7 @@ class _ProfilePageState extends State<ProfilePage> {
         widget.settingsService,
         widget.downloadManager,
         widget.accountSyncService,
+        widget.updateService,
       ]),
       builder: (context, _) {
         final user = widget.settingsService.userProfile;
@@ -364,6 +369,8 @@ class _ProfilePageState extends State<ProfilePage> {
         final activeCount = widget.downloadManager.downloadingCount;
         final completedCount = widget.settingsService.downloads.length;
         final webDav = widget.settingsService.webDavConfig;
+        final hasUpdate = widget.updateService.hasAvailableUpdate;
+        final latestVer = widget.updateService.latestRelease?.latestVersion ?? '';
         final theme = Theme.of(context);
 
         return Scaffold(
@@ -629,21 +636,55 @@ class _ProfilePageState extends State<ProfilePage> {
                         horizontal: 14,
                         vertical: 4,
                       ),
-                      leading: CircleAvatar(
-                        radius: 17,
-                        backgroundColor:
-                            theme.colorScheme.surfaceContainerHighest,
-                        child: Icon(
-                          Icons.settings_rounded,
-                          size: 18,
-                          color: theme.colorScheme.onSurfaceVariant,
+                      leading: Badge(
+                        isLabelVisible: hasUpdate,
+                        smallSize: 8,
+                        backgroundColor: Colors.redAccent,
+                        child: CircleAvatar(
+                          radius: 17,
+                          backgroundColor:
+                              theme.colorScheme.surfaceContainerHighest,
+                          child: Icon(
+                            Icons.settings_rounded,
+                            size: 18,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
-                      title: const Text(
-                        '设置',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+                      title: Row(
+                        children: [
+                          const Text(
+                            '设置',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          if (hasUpdate) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.redAccent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '有新版 v$latestVer',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                      subtitle: const Text('SMAPI 适配、翻译外观、代理、缓存与检查更新'),
+                      subtitle: Text(
+                        hasUpdate
+                            ? '检测到新版本 v$latestVer，点击前往检查更新'
+                            : 'SMAPI 适配、翻译外观、代理、缓存与检查更新',
+                      ),
                       trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: _openSettingsPage,
                     ),

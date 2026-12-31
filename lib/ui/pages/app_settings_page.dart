@@ -20,6 +20,7 @@ class AppSettingsPage extends StatefulWidget {
     required this.compatService,
     required this.translationService,
     required this.installerService,
+    required this.updateService,
   });
 
   final SettingsService settingsService;
@@ -27,6 +28,7 @@ class AppSettingsPage extends StatefulWidget {
   final SmapiCompatService compatService;
   final TranslationService translationService;
   final ModInstallerService installerService;
+  final AppUpdateService updateService;
 
   @override
   State<AppSettingsPage> createState() => _AppSettingsPageState();
@@ -93,13 +95,20 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
   }
 
   /// 检查 GitHub Releases 最新版本，并在软件内直接提供进度下载与安装引导
-  Future<void> _checkForUpdates() async {
+  Future<void> _checkForUpdates({bool openCachedIfAvailable = false}) async {
     if (_checkingUpdate) return;
+
+    // 若后台静默检测已发现新版本，用户点「立即更新」可直接弹窗免去重复等待
+    final cached = widget.updateService.latestRelease;
+    if (openCachedIfAvailable && cached != null && cached.hasUpdate) {
+      await _showUpdateDialog(widget.updateService, cached);
+      return;
+    }
+
     setState(() => _checkingUpdate = true);
     final messenger = ScaffoldMessenger.of(context);
-    final updateService = AppUpdateService(widget.apiService.dio);
     try {
-      final info = await updateService.checkForUpdate();
+      final info = await widget.updateService.checkForUpdate();
       if (!mounted) return;
       if (!info.hasUpdate) {
         messenger.showSnackBar(
@@ -109,7 +118,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
         );
         return;
       }
-      await _showUpdateDialog(updateService, info);
+      await _showUpdateDialog(widget.updateService, info);
     } catch (e) {
       if (!mounted) return;
       messenger.showSnackBar(
@@ -281,9 +290,13 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.settingsService,
+      listenable:
+          Listenable.merge([widget.settingsService, widget.updateService]),
       builder: (context, _) {
         final s = widget.settingsService.settings;
+        final hasUpdate = widget.updateService.hasAvailableUpdate;
+        final latestVer =
+            widget.updateService.latestRelease?.latestVersion ?? '';
         final theme = Theme.of(context);
 
         return Scaffold(
@@ -580,35 +593,77 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                           ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
-                            leading: ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: Image.asset(
-                                'assets/icon/app_icon.png',
-                                width: 34,
-                                height: 34,
-                                fit: BoxFit.cover,
+                            leading: Badge(
+                              isLabelVisible: hasUpdate,
+                              smallSize: 8,
+                              backgroundColor: Colors.redAccent,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.asset(
+                                  'assets/icon/app_icon.png',
+                                  width: 34,
+                                  height: 34,
+                                  fit: BoxFit.cover,
+                                ),
                               ),
                             ),
-                            title: const Text(
-                              '检查更新',
-                              style: TextStyle(fontWeight: FontWeight.w700),
+                            title: Row(
+                              children: [
+                                const Text(
+                                  '检查更新',
+                                  style: TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                                if (hasUpdate) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: const BoxDecoration(
+                                      color: Colors.redAccent,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
-                            subtitle: const Text(
-                              '星露谷NW v${AppUpdateService.currentVersion} · 自动检测并升级新版',
-                            ),
-                            trailing: FilledButton.tonal(
-                              onPressed:
-                                  _checkingUpdate ? null : _checkForUpdates,
-                              child: _checkingUpdate
-                                  ? const SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
+                            subtitle: Text(
+                              hasUpdate
+                                  ? '当前 v${AppUpdateService.currentVersion}  →  发现新版本 v$latestVer'
+                                  : '星露谷NW v${AppUpdateService.currentVersion} · 自动检测并升级新版',
+                              style: hasUpdate
+                                  ? const TextStyle(
+                                      color: Colors.redAccent,
+                                      fontWeight: FontWeight.w600,
                                     )
-                                  : const Text('检查更新'),
+                                  : null,
                             ),
+                            trailing: hasUpdate
+                                ? FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: Colors.redAccent,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                    onPressed: _checkingUpdate
+                                        ? null
+                                        : () => _checkForUpdates(
+                                              openCachedIfAvailable: true,
+                                            ),
+                                    child: Text('更新 v$latestVer'),
+                                  )
+                                : FilledButton.tonal(
+                                    onPressed: _checkingUpdate
+                                        ? null
+                                        : () => _checkForUpdates(),
+                                    child: _checkingUpdate
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const Text('检查更新'),
+                                  ),
                           ),
                           ListTile(
                             dense: true,

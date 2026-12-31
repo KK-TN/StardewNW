@@ -415,14 +415,55 @@ class _ModDetailPageState extends State<ModDetailPage> {
       return;
     }
 
-    // 3. Windows 桌面端：使用内置 Edge WebView2 直接接管下载进下载管理队列
+    // 3. Windows 桌面端：与 Android 端完全同步 —— 默认 0 弹窗后台静默直连拿直链，仅未登录或遇真人验证才弹窗
     if (Platform.isWindows) {
+      setState(() => _preparingFileIds.add(file.fileId));
+      NexusWebViewResult silentRes = const NexusWebViewResult();
+      try {
+        silentRes = await WindowsNexusWebViewPage.trySilentFetchDownloadUrl(
+          context: context,
+          modId: mod.modId,
+          fileId: file.fileId,
+        );
+      } finally {
+        if (mounted) setState(() => _preparingFileIds.remove(file.fileId));
+      }
+
+      if (silentRes.interceptedDownloadUrl != null &&
+          silentRes.interceptedDownloadUrl!.isNotEmpty) {
+        widget.downloadManager.enqueueDirectUrlDownload(
+          mod: mod,
+          file: file,
+          downloadUrl: silentRes.interceptedDownloadUrl!,
+          displayModName: displayTitle,
+          cookieHeader: silentRes.cookieHeader,
+          userAgent: silentRes.userAgent,
+        );
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已直接开始下载：${_zhFileNames[file.fileId] ?? file.name}'),
+            action: SnackBarAction(
+              label: '查看进度',
+              onPressed: _openDownloadManager,
+            ),
+          ),
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      final reasonTip = switch (silentRes.failureReason) {
+        'cf_challenge' => '请完成真人验证',
+        'not_logged_in' => '请先登录 N 网',
+        _ => '安全验证与下载',
+      };
       final res = await Navigator.of(context).push<NexusWebViewResult>(
         MaterialPageRoute(
           builder: (_) => WindowsNexusWebViewPage(
             mode: NexusWebViewMode.downloadIntercept,
             initialUrl: mod.fileDownloadPageUrl(file.fileId),
-            title: '下载 · ${_zhFileNames[file.fileId] ?? file.name}',
+            title: '$reasonTip · ${_zhFileNames[file.fileId] ?? file.name}',
             fileId: file.fileId,
           ),
         ),

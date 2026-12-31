@@ -50,6 +50,203 @@ class WindowsNexusWebViewPage extends StatefulWidget {
     }
   }
 
+  /// Windows 端无弹窗后台静默取直链（与 Android 端完全对称）：
+  /// 通过 Overlay 真正挂载 1x1 透明隐藏 Edge WebView2（共享持久化登录 Cookie 与同 TLS 指纹），
+  /// 若已登录且无 Cloudflare 真人验证，0 弹窗直接拿直链秒下；
+  /// 仅在未登录或遇 CF 真人验证时才返回原因，交由弹窗让用户本人操作。
+  static Future<NexusWebViewResult> trySilentFetchDownloadUrl({
+    required BuildContext context,
+    required int modId,
+    required int fileId,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    if (!Platform.isWindows) {
+      return const NexusWebViewResult(failureReason: 'unsupported');
+    }
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) {
+      return const NexusWebViewResult(failureReason: 'no_overlay');
+    }
+
+    try {
+      final version = await WebviewController.getWebViewVersion();
+      if (version == null || version.isEmpty) {
+        return const NexusWebViewResult(failureReason: 'no_webview2');
+      }
+      await ensureEnvironmentInitialized();
+    } catch (e) {
+      return NexusWebViewResult(failureReason: 'init_error:$e');
+    }
+
+    final completer = Completer<NexusWebViewResult>();
+    final ctrl = WebviewController();
+    final subs = <StreamSubscription<dynamic>>[];
+    OverlayEntry? entry;
+    bool finished = false;
+    String latestUrl = '';
+    bool probeDispatched = false;
+
+    void finish(NexusWebViewResult res) {
+      if (finished) return;
+      finished = true;
+      for (final s in subs) {
+        s.cancel();
+      }
+      try {
+        entry?.remove();
+      } catch (_) {}
+      if (ctrl.value.isInitialized) {
+        unawaited(ctrl.dispose().catchError((_) {}));
+      }
+      completer.complete(res);
+    }
+
+    final timer = Timer(
+      timeout,
+      () => finish(const NexusWebViewResult(failureReason: 'timeout')),
+    );
+
+    try {
+      await ctrl.initialize();
+      await ctrl.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
+
+      subs.add(
+        ctrl.url.listen((url) {
+          latestUrl = url;
+          if (!finished && NexusWebViewPage.isNexusDownloadUrl(url)) {
+            finish(NexusWebViewResult(interceptedDownloadUrl: url));
+          }
+        }),
+      );
+
+      subs.add(
+        ctrl.webMessage.listen((raw) {
+          if (finished) return;
+          try {
+            final map = raw is String ? jsonDecode(raw) : raw;
+            if (map is Map) {
+              final url = (map['url'] ?? '').toString();
+              if (url.startsWith('http')) {
+                finish(
+                  NexusWebViewResult(
+                    interceptedDownloadUrl: url,
+                    cookieHeader: (map['cookie'] ?? '').toString(),
+                    userAgent: (map['ua'] ?? '').toString(),
+                  ),
+                );
+                return;
+              }
+              finish(
+                NexusWebViewResult(
+                  failureReason: (map['error'] ?? 'unknown').toString(),
+                ),
+              );
+              return;
+            }
+          } catch (_) {}
+          finish(const NexusWebViewResult(failureReason: 'parse_error'));
+        }),
+      );
+
+      subs.add(
+        ctrl.loadingState.listen((state) async {
+          if (finished || state != LoadingState.navigationCompleted) return;
+          final lower = latestUrl.toLowerCase();
+          if (lower.contains('/auth/sign_in') || lower.contains('/login')) {
+            finish(const NexusWebViewResult(failureReason: 'not_logged_in'));
+            return;
+          }
+          if (!lower.contains('nexusmods.com') || probeDispatched) return;
+          probeDispatched = true;
+
+          // 在真实挂载的同源页面里检测是否遇到真人验证，无验证则直接请求下载直链
+          try {
+            await ctrl.executeScript('''
+              (async function() {
+                function send(obj) {
+                  try {
+                    if (window.chrome && window.chrome.webview) {
+                      window.chrome.webview.postMessage(JSON.stringify(obj));
+                    }
+                  } catch (_) {}
+                }
+                try {
+                  const title = (document.title || '').toLowerCase();
+                  if (title.includes('just a moment') ||
+                      document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+                      document.getElementById('challenge-running')) {
+                    send({ error: 'cf_challenge' });
+                    return;
+                  }
+                  const resp = await fetch('/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                      'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: 'fid=$fileId&game_id=1303'
+                  });
+                  const rawText = await resp.text();
+                  if (!resp.ok) {
+                    send({ error: resp.status === 401 || resp.status === 403 ? 'not_logged_in' : ('http_' + resp.status) });
+                    return;
+                  }
+                  let json = null;
+                  try { json = JSON.parse(rawText); } catch (_) {}
+                  if (json && json.url && json.url.startsWith('http')) {
+                    send({
+                      url: json.url,
+                      cookie: document.cookie || '',
+                      ua: navigator.userAgent || ''
+                    });
+                    return;
+                  }
+                  const lowerTxt = rawText.toLowerCase();
+                  if (lowerTxt.includes('log in') || lowerTxt.includes('sign in') || lowerTxt.includes('logged in')) {
+                    send({ error: 'not_logged_in' });
+                  } else {
+                    send({ error: 'cf_or_manual_required' });
+                  }
+                } catch (e) {
+                  send({ error: String(e) });
+                }
+              })();
+            ''');
+          } catch (e) {
+            finish(NexusWebViewResult(failureReason: 'script_err:$e'));
+          }
+        }),
+      );
+
+      entry = OverlayEntry(
+        builder: (_) => Positioned(
+          left: -10,
+          top: -10,
+          width: 1,
+          height: 1,
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: 0.01,
+              child: Webview(ctrl, width: 1, height: 1),
+            ),
+          ),
+        ),
+      );
+      overlay.insert(entry);
+
+      await ctrl.loadUrl(
+        'https://www.nexusmods.com/stardewvalley/mods/$modId?tab=files&file_id=$fileId',
+      );
+    } catch (e) {
+      finish(NexusWebViewResult(failureReason: 'load_err:$e'));
+    }
+
+    final result = await completer.future;
+    timer.cancel();
+    return result;
+  }
+
   @override
   State<WindowsNexusWebViewPage> createState() =>
       _WindowsNexusWebViewPageState();

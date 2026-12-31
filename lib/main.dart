@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'services/account_sync_service.dart';
+import 'services/app_update_service.dart';
 import 'services/download_manager_service.dart';
 import 'services/mod_installer_service.dart';
 import 'services/nexus_api_service.dart';
@@ -30,10 +31,14 @@ Future<void> main() async {
     settingsService: settingsService,
     apiService: apiService,
   );
+  final updateService = AppUpdateService(apiService.dio);
 
-  // 后台异步加载翻译缓存、SMAPI 兼容性库，若开启自动 WebDAV 同步则静默拉取最新账号数据
+  // 后台异步加载翻译缓存、SMAPI 兼容性库；延迟 2 秒静默检查新版本（仅亮小红点不弹窗打扰）
   await translationService.init();
   compatService.init();
+  Future.delayed(const Duration(seconds: 2), () {
+    updateService.checkInBackground();
+  });
   if (settingsService.webDavConfig.autoSync &&
       settingsService.webDavConfig.isConfigured) {
     accountSyncService.syncWithWebDav(silent: true);
@@ -48,6 +53,7 @@ Future<void> main() async {
       installerService: installerService,
       downloadManager: downloadManager,
       accountSyncService: accountSyncService,
+      updateService: updateService,
     ),
   );
 }
@@ -63,6 +69,7 @@ class StardewNwApp extends StatelessWidget {
     required this.installerService,
     required this.downloadManager,
     required this.accountSyncService,
+    required this.updateService,
   });
 
   final SettingsService settingsService;
@@ -72,6 +79,7 @@ class StardewNwApp extends StatelessWidget {
   final ModInstallerService installerService;
   final DownloadManagerService downloadManager;
   final AccountSyncService accountSyncService;
+  final AppUpdateService updateService;
 
   @override
   Widget build(BuildContext context) {
@@ -106,6 +114,7 @@ class StardewNwApp extends StatelessWidget {
             installerService: installerService,
             downloadManager: downloadManager,
             accountSyncService: accountSyncService,
+            updateService: updateService,
           ),
         );
       },
