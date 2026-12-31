@@ -44,7 +44,7 @@ add_definitions(
 # of modifying this function.
 function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_features(${TARGET} PUBLIC cxx_std_17)
-  if(TARGET STREQUAL "webview_windows_plugin")
+  if("${TARGET}" STREQUAL "webview_windows_plugin")
     # 兼容新版 Visual Studio (MSVC 14.52+) 对 webview_windows 旧式协程语法的弃用警告
     target_compile_options(${TARGET} PRIVATE /W3 /wd4100 /wd4996)
   else()
