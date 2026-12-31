@@ -320,50 +320,50 @@ Fixed a crash in 1.6.
     });
   });
 
-  group('AnnouncementService 动态公告红点与强弹控制测试', () {
-    test('默认不强制弹窗仅亮小红点，读后熄灭；显式设置 forcePopup=true 时触发一次强弹', () async {
+  group('AnnouncementService 逐条独立已读与强弹控制测试', () {
+    test('支持多条公告独立标红点、点哪条灭哪条、一键全部已读与单条 forcePopup 强弹', () async {
       SharedPreferences.setMockInitialValues({});
       final svc = AnnouncementService(Dio());
       await svc.init();
 
       // 首次启动含首期入谷须知公告（id=1, forcePopup=true）：开屏强调弹出一次并亮小红点
       expect(svc.hasUnread, isTrue);
-      expect(svc.shouldForcePopup, isTrue);
+      expect(svc.unreadCount, 1);
+      expect(svc.pendingForcePopupAnnouncement?.id, 1);
 
-      // 用户点击阅读后小红点立刻熄灭
-      await svc.markLatestRead();
+      // 阅读第 1 条后红点熄灭且不再强弹
+      await svc.markRead(1);
       expect(svc.hasUnread, isFalse);
       expect(svc.shouldForcePopup, isFalse);
 
-      // 模拟云端下发新公告 id=2（默认 forcePopup=false）：重新亮小红点，依然不强弹
-      svc.applyPayloadJsonForTest('''
-{
-  "latestId": 2,
-  "announcements": [
-    { "id": 2, "title": "普通更新通知", "date": "2027-01-01", "tag": "通知", "forcePopup": false, "content": "Hello" },
-    { "id": 1, "title": "旧公告", "date": "2026-12-31", "tag": "须知", "forcePopup": false, "content": "Old" }
-  ]
-}
-''');
-      expect(svc.hasUnread, isTrue);
-      expect(svc.shouldForcePopup, isFalse);
-      await svc.markLatestRead();
-      expect(svc.hasUnread, isFalse);
-
-      // 模拟作者特意强调的紧急公告 id=3（forcePopup=true）：同时亮红点并触发强弹，读后关闭
+      // 模拟云端新增两条普通公告 id=2 与 id=3（均为 forcePopup=false）
       svc.applyPayloadJsonForTest('''
 {
   "latestId": 3,
   "announcements": [
-    { "id": 3, "title": "重要修复提醒", "date": "2027-01-02", "tag": "重要", "forcePopup": true, "content": "Important" }
+    { "id": 3, "title": "新公告三", "date": "2027-01-02", "tag": "通知", "forcePopup": false, "content": "Body 3" },
+    { "id": 2, "title": "新公告二", "date": "2027-01-01", "tag": "更新", "forcePopup": false, "content": "Body 2" },
+    { "id": 1, "title": "入谷须知", "date": "2026-12-31", "tag": "须知", "forcePopup": true, "content": "Body 1" }
   ]
 }
 ''');
-      expect(svc.hasUnread, isTrue);
-      expect(svc.shouldForcePopup, isTrue);
-      await svc.markLatestRead();
-      expect(svc.hasUnread, isFalse);
+      expect(svc.unreadCount, 2);
+      expect(svc.isUnread(3), isTrue);
+      expect(svc.isUnread(2), isTrue);
+      expect(svc.isRead(1), isTrue);
       expect(svc.shouldForcePopup, isFalse);
+
+      // 只点进阅读第 3 条：第 3 条灭红点，第 2 条仍保持未读，外层公告按钮继续亮红点
+      await svc.markRead(3);
+      expect(svc.isRead(3), isTrue);
+      expect(svc.isUnread(2), isTrue);
+      expect(svc.unreadCount, 1);
+      expect(svc.hasUnread, isTrue);
+
+      // 一键全部已读：外层红点彻底熄灭
+      await svc.markAllRead();
+      expect(svc.unreadCount, 0);
+      expect(svc.hasUnread, isFalse);
     });
   });
 }

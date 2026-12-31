@@ -24,6 +24,11 @@ class AppAnnouncement {
   /// 是否强制弹出提醒（默认 false：仅亮小红点不打扰；仅作者显式设为 true 时在未读前自动弹窗一次）
   final bool forcePopup;
 
+  /// 提取用于公告列表卡片展示的紧凑摘要文本
+  String get previewText => content
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
@@ -46,10 +51,10 @@ class AppAnnouncement {
 }
 
 /// 云端动态公告服务（托管在 GitHub 仓库 docs/announcement.json，免发版热更新）
-/// 1. 优先拉取 GitHub Raw，失败自动回退 jsDelivr CDN，国内免代理也能快速刷新；
-/// 2. 严格遵守不打扰原则：默认仅亮小红点提醒，仅当作者显式配置 forcePopup=true 时自动弹窗一次。
+/// 支持逐条独立已读状态管理，适配「公告中心列表页 -> 单条详情页」双层交互。
 class AnnouncementService extends ChangeNotifier {
-  static const _kLastReadId = 'announcement_last_read_id_v1';
+  static const _kLegacyLastReadId = 'announcement_last_read_id_v1';
+  static const _kReadIds = 'announcement_read_ids_v2';
   static const _kCachedList = 'announcement_cached_json_v1';
 
   static const _remoteUrls = [
@@ -57,7 +62,7 @@ class AnnouncementService extends ChangeNotifier {
     'https://cdn.jsdelivr.net/gh/KK-TN/StardewNW@main/docs/announcement.json',
   ];
 
-  /// 内置首期默认公告（离线首次启动即可直接查看，联网后自动同步最新公告）
+  /// 内置首期默认公告（开屏强调一次；离线首次启动即可直接查看，联网后自动同步最新公告）
   static const AppAnnouncement builtInFirstAnnouncement = AppAnnouncement(
     id: 1,
     title: '🍺 来自鹈鹕镇的一封信 · 农夫入谷须知',
@@ -77,7 +82,7 @@ class AnnouncementService extends ChangeNotifier {
 
   final Dio _dio;
   SharedPreferences? _prefs;
-  int _lastReadId = 0;
+  final Set<int> _readIds = {};
   List<AppAnnouncement> _announcements = [builtInFirstAnnouncement];
   bool _refreshing = false;
 
@@ -85,31 +90,61 @@ class AnnouncementService extends ChangeNotifier {
 
   List<AppAnnouncement> get announcements => List.unmodifiable(_announcements);
   bool get isRefreshing => _refreshing;
-  int get lastReadId => _lastReadId;
 
   AppAnnouncement? get latestAnnouncement =>
       _announcements.isNotEmpty ? _announcements.first : null;
 
-  /// 是否存在未读新公告（控制「公告」按钮右上角小红点）
-  bool get hasUnread {
-    final latest = latestAnnouncement;
-    return latest != null && latest.id > _lastReadId;
+  /// 判断单条公告是否已读
+  bool isRead(int id) => _readIds.contains(id);
+
+  /// 判断单条公告是否未读
+  bool isUnread(int id) => !_readIds.contains(id);
+
+  /// 当前全部未读公告条数
+  int get unreadCount =>
+      _announcements.where((a) => !_readIds.contains(a.id)).length;
+
+  /// 是否存在任意未读公告（驱动首页「公告」按钮右上角小红点）
+  bool get hasUnread => unreadCount > 0;
+
+  /// 获取需要开屏强制强调的单条未读公告（仅当作者显式配置 forcePopup=true 且未读时返回）
+  AppAnnouncement? get pendingForcePopupAnnouncement {
+    for (final a in _announcements) {
+      if (a.forcePopup && !_readIds.contains(a.id)) {
+        return a;
+      }
+    }
+    return null;
   }
 
-  /// 是否需要自动强制弹窗（仅当存在未读公告且作者显式标记 forcePopup=true 时返回 true）
-  bool get shouldForcePopup {
-    final latest = latestAnnouncement;
-    return hasUnread && latest != null && latest.forcePopup;
-  }
+  /// 是否需要自动强制弹窗
+  bool get shouldForcePopup => pendingForcePopupAnnouncement != null;
 
-  /// 初始化本地已读状态与缓存公告
+  /// 初始化本地逐条已读集合与缓存公告（兼容平滑迁移旧版 lastReadId）
   Future<void> init({SharedPreferences? prefsOverride}) async {
     _prefs = prefsOverride ?? await SharedPreferences.getInstance();
-    _lastReadId = _prefs?.getInt(_kLastReadId) ?? 0;
 
     final cachedRaw = _prefs?.getString(_kCachedList);
     if (cachedRaw != null && cachedRaw.isNotEmpty) {
       _applyPayloadJson(cachedRaw);
+    }
+
+    _readIds.clear();
+    final savedIds = _prefs?.getStringList(_kReadIds);
+    if (savedIds != null) {
+      for (final s in savedIds) {
+        final id = int.tryParse(s);
+        if (id != null && id > 0) _readIds.add(id);
+      }
+    } else {
+      // 平滑兼容迁移旧版单值 lastReadId
+      final legacyMax = _prefs?.getInt(_kLegacyLastReadId) ?? 0;
+      if (legacyMax > 0) {
+        for (final a in _announcements) {
+          if (a.id <= legacyMax) _readIds.add(a.id);
+        }
+        await _persistReadIds();
+      }
     }
     notifyListeners();
   }
@@ -138,9 +173,7 @@ class AnnouncementService extends ChangeNotifier {
               break;
             }
           }
-        } catch (_) {
-          // 自动尝试下一个备用源
-        }
+        } catch (_) {}
       }
     } catch (e) {
       AppLogService.instance.warn('Announcement', '静默拉取云端公告失败：$e');
@@ -150,7 +183,6 @@ class AnnouncementService extends ChangeNotifier {
     }
   }
 
-  /// 单元测试辅助方法：直接灌入云端 JSON 测试红点与强弹逻辑
   @visibleForTesting
   bool applyPayloadJsonForTest(String raw) {
     final ok = _applyPayloadJson(raw);
@@ -177,14 +209,30 @@ class AnnouncementService extends ChangeNotifier {
     }
   }
 
-  /// 标记当前最新公告已读，立即熄灭小红点
-  Future<void> markLatestRead() async {
-    final latest = latestAnnouncement;
-    if (latest == null) return;
-    if (latest.id > _lastReadId) {
-      _lastReadId = latest.id;
-      await _prefs?.setInt(_kLastReadId, _lastReadId);
+  /// 标记指定单条公告为已读
+  Future<void> markRead(int id) async {
+    if (id <= 0 || _readIds.contains(id)) return;
+    _readIds.add(id);
+    await _persistReadIds();
+    notifyListeners();
+  }
+
+  /// 一键将当前所有公告标记为已读
+  Future<void> markAllRead() async {
+    bool changed = false;
+    for (final a in _announcements) {
+      if (_readIds.add(a.id)) changed = true;
+    }
+    if (changed) {
+      await _persistReadIds();
       notifyListeners();
     }
+  }
+
+  Future<void> _persistReadIds() async {
+    await _prefs?.setStringList(
+      _kReadIds,
+      _readIds.map((e) => e.toString()).toList(),
+    );
   }
 }

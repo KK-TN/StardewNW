@@ -12,6 +12,7 @@ import '../../services/smapi_compat_service.dart';
 import '../../services/translation_service.dart';
 import '../theme/stardew_theme.dart';
 import '../widgets/mod_card.dart';
+import 'announcements_page.dart';
 import 'local_mods_page.dart';
 import 'mod_detail_page.dart';
 import 'profile_page.dart';
@@ -98,182 +99,115 @@ class _HomePageState extends State<HomePage> {
     _maybeShowForcedAnnouncement();
   }
 
-  /// 仅当作者在云端公告显式设置 forcePopup=true 且用户未读时，自动弹出一次公告窗口；
+  /// 仅当作者在云端公告显式设置 forcePopup=true 且该条未读时，开屏弹出该单条公告强调一次；
   /// 默认情况（forcePopup=false）绝不强制弹出，只在「公告」按钮亮小红点提醒。
   void _maybeShowForcedAnnouncement() {
-    if (!mounted || !widget.announcementService.shouldForcePopup) return;
-    final latest = widget.announcementService.latestAnnouncement;
-    if (latest == null || latest.id == _lastForcedPopupId) return;
-    _lastForcedPopupId = latest.id;
-    _openAnnouncementDialog();
+    if (!mounted) return;
+    final target = widget.announcementService.pendingForcePopupAnnouncement;
+    if (target == null || target.id == _lastForcedPopupId) return;
+    _lastForcedPopupId = target.id;
+    _showSingleForceAnnouncementDialog(target);
   }
 
-  Future<void> _openAnnouncementDialog() async {
-    await widget.announcementService.markLatestRead();
+  /// 点击 MOD 广场「公告」按钮：直接进入独立的「公告中心」列表页（逐条卡片，点哪条看哪条）
+  void _openAnnouncementsPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AnnouncementsPage(
+          announcementService: widget.announcementService,
+        ),
+      ),
+    );
+  }
+
+  /// 仅针对作者显式开启 forcePopup=true 的单条重要公告，开屏弹出精巧阅读弹窗
+  Future<void> _showSingleForceAnnouncementDialog(
+    AppAnnouncement item,
+  ) async {
+    await widget.announcementService.markRead(item.id);
     if (!mounted) return;
 
+    final theme = Theme.of(context);
     await showDialog<void>(
       context: context,
-      builder: (ctx) => ListenableBuilder(
-        listenable: widget.announcementService,
-        builder: (ctx, _) {
-          final theme = Theme.of(ctx);
-          final list = widget.announcementService.announcements;
-          final latest = widget.announcementService.latestAnnouncement;
-          final older = list.length > 1 ? list.sublist(1) : <AppAnnouncement>[];
-          return AlertDialog(
-            title: Row(
-              children: [
-                Icon(
-                  Icons.campaign_rounded,
-                  color: theme.colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                const Expanded(child: Text('星露谷NW 公告栏')),
-                IconButton(
-                  tooltip: '刷新最新公告',
-                  icon: widget.announcementService.isRefreshing
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh_rounded, size: 19),
-                  onPressed: widget.announcementService.isRefreshing
-                      ? null
-                      : () async {
-                          await widget.announcementService
-                              .refreshInBackground();
-                          await widget.announcementService.markLatestRead();
-                        },
-                ),
-              ],
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.campaign_rounded, color: theme.colorScheme.primary),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                item.title,
+                style: const TextStyle(fontSize: 15.5),
+              ),
             ),
-            content: SizedBox(
-              width: 460,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 440),
-                child: SingleChildScrollView(
-                  child: latest == null
-                      ? const Text('暂无公告')
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: 4,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: theme.colorScheme.primaryContainer,
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Text(
-                                    latest.tag,
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w700,
-                                      color:
-                                          theme.colorScheme.onPrimaryContainer,
-                                    ),
-                                  ),
-                                ),
-                                if (latest.date.isNotEmpty)
-                                  Text(
-                                    latest.date,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: theme.colorScheme.outline,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              latest.title,
-                              style: const TextStyle(
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: theme.colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.45),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: SelectableText(
-                                latest.content,
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  height: 1.6,
-                                ),
-                              ),
-                            ),
-                            if (older.isNotEmpty) ...[
-                              const SizedBox(height: 12),
-                              Text(
-                                '往期公告',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  color: theme.colorScheme.outline,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              ...older.map(
-                                (item) => ExpansionTile(
-                                  tilePadding: EdgeInsets.zero,
-                                  dense: true,
-                                  title: Text(
-                                    item.title,
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  subtitle: item.date.isNotEmpty
-                                      ? Text(
-                                          item.date,
-                                          style: const TextStyle(fontSize: 10.5),
-                                        )
-                                      : null,
-                                  children: [
-                                    Padding(
-                                      padding: const EdgeInsets.only(bottom: 8),
-                                      child: SelectableText(
-                                        item.content,
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          height: 1.5,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ],
+          ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 400),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
                         ),
-                ),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          item.tag,
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.redAccent,
+                          ),
+                        ),
+                      ),
+                      if (item.date.isNotEmpty)
+                        Text(
+                          item.date,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SelectableText(
+                    item.content,
+                    style: const TextStyle(fontSize: 12.8, height: 1.6),
+                  ),
+                ],
               ),
             ),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('我知道了'),
-              ),
-            ],
-          );
-        },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _openAnnouncementsPage();
+            },
+            child: const Text('全部公告'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('我知道了'),
+          ),
+        ],
       ),
     );
   }
@@ -798,7 +732,7 @@ class _HomePageState extends State<HomePage> {
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: _openAnnouncementDialog,
+          onTap: _openAnnouncementsPage,
           child: SizedBox(
             height: 30,
             child: Padding(
