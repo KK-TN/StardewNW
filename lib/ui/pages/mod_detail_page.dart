@@ -80,7 +80,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
 
   bool _showOriginalLongText = false;
   bool _translatingLongText = false;
+  bool _showOriginalFiles = false;
+  bool _translatingFiles = false;
   bool _showOldFiles = false;
+  final Set<int> _expandedFileDescIds = {};
   int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖, 3: 类似推荐
 
   // 相似 MOD 推荐懒加载状态与中文标题缓存
@@ -193,21 +196,21 @@ class _ModDetailPageState extends State<ModDetailPage> {
         _similarLoading = false;
       });
 
-      // 开启自动翻译时后台并发翻译相似 MOD 标题
+      // 开启自动翻译时后台一次性批量翻译相似 MOD 标题（仅 1 次请求，防限流）
       if (widget.settingsService.settings.autoTranslate && list.isNotEmpty) {
-        Future.wait(
-          list.map((item) async {
-            final cached = widget.translationService.getCached(item.name);
-            if (cached != null && cached.isNotEmpty) {
-              if (mounted) setState(() => _zhSimilarTitles[item.modId] = cached);
-              return;
+        final rawNames = list.map((e) => e.name).toList();
+        final zhNames =
+            await widget.translationService.translateBatchToZh(rawNames);
+        if (mounted) {
+          setState(() {
+            for (int i = 0; i < list.length && i < zhNames.length; i++) {
+              final zh = zhNames[i];
+              if (zh.isNotEmpty && zh != list[i].name) {
+                _zhSimilarTitles[list[i].modId] = zh;
+              }
             }
-            final zh = await widget.translationService.translateToZh(item.name);
-            if (mounted && zh.isNotEmpty && zh != item.name) {
-              setState(() => _zhSimilarTitles[item.modId] = zh);
-            }
-          }),
-        );
+          });
+        }
       }
     } catch (e) {
       if (!mounted) return;
@@ -268,110 +271,220 @@ class _ModDetailPageState extends State<ModDetailPage> {
     }
   }
 
-  /// 并发执行标题/简报、结构化区块（跳过代码块）、以及文件列表名称与说明翻译
+  /// 高效批量打包翻译：将标题/简报/要点/前置、全部文件列表、结构化长文分别合并为极少数批量请求，
+  /// 彻底避免并发洪水打爆免费翻译接口导致大面积翻译失败。
   Future<void> _runAutoTranslations(
     NexusMod mod,
     List<String> rawHighlights,
     List<BbcodeBlock> blocks,
-    List<ModFile> files,
-  ) async {
-    // 1. 优先并发翻译标题、一句话简介与要点
-    final titleFuture = widget.translationService.translateToZh(mod.name);
-    final summaryFuture = widget.translationService.translateToZh(mod.summary);
-    final highlightsFuture = rawHighlights.isEmpty
-        ? Future.value(<String>[])
-        : widget.translationService.translateBatchToZh(rawHighlights);
+    List<ModFile> files, {
+    bool forceRetry = false,
+  }) async {
+    if (forceRetry) {
+      widget.translationService.resetCooldowns();
+    }
 
-    final quick =
-        await Future.wait([titleFuture, summaryFuture, highlightsFuture]);
+    // 1. 头部基础信息打包成 1 次批量请求：标题 + 一句话简介 + 要点 + 全部前置名
+    final headerInputs = <String>[
+      mod.name,
+      mod.summary,
+      ...rawHighlights,
+      ...mod.requirements.map((r) => r.modName),
+    ];
+    final headerResults = await widget.translationService.translateBatchToZh(
+      headerInputs,
+      forceRetry: forceRetry,
+    );
     if (!mounted) return;
+
+    final hLen = rawHighlights.length;
     setState(() {
-      _zhTitle = quick[0] as String;
-      _zhSummary = quick[1] as String;
-      final h = quick[2] as List<String>;
-      if (h.isNotEmpty) _zhHighlights = h;
+      if (headerResults.isNotEmpty) _zhTitle = headerResults[0];
+      if (headerResults.length > 1) _zhSummary = headerResults[1];
+      if (hLen > 0 && headerResults.length >= 2 + hLen) {
+        _zhHighlights = headerResults.sublist(2, 2 + hLen);
+      }
+      final reqOffset = 2 + hLen;
+      for (int i = 0; i < mod.requirements.length; i++) {
+        final idx = reqOffset + i;
+        if (idx < headerResults.length) {
+          final zh = headerResults[idx];
+          final orig = mod.requirements[i].modName;
+          if (zh.isNotEmpty && zh != orig) {
+            _zhReqNames[orig] = zh;
+          }
+        }
+      }
     });
     widget.settingsService.recordModVisit(mod, zhTitle: _zhTitle);
 
-    // 1.5 并发翻译前置 MOD 名称（便于中文玩家快速分辨前置，同时保留英文原名）
-    if (mod.requirements.isNotEmpty) {
-      Future.wait(
-        mod.requirements.map((req) async {
-          if (req.modName.trim().isEmpty) return;
-          final zh = await widget.translationService.translateToZh(req.modName);
-          if (mounted && zh.isNotEmpty && zh != req.modName) {
-            setState(() => _zhReqNames[req.modName] = zh);
-          }
-        }),
-      );
-    }
-
-    // 2. 并发翻译主文件列表的名称和说明（让文件下载页直接呈现清晰中文）
+    // 2. 全部非历史文件列表打包成 1~2 次批量请求（名称 + 说明全翻译，不再截断前 16 个）
     final visibleFiles = files
         .where((f) => f.category.toUpperCase() != 'OLD_VERSION')
-        .take(16)
         .toList();
-    if (visibleFiles.isNotEmpty) {
-      Future.wait(
-        visibleFiles.map((f) async {
-          final cleanDesc = BbcodeParser.toReadableText(f.description);
-          final res = await Future.wait([
-            widget.translationService.translateToZh(f.name),
-            cleanDesc.isNotEmpty
-                ? widget.translationService.translateToZh(cleanDesc)
-                : Future.value(''),
-          ]);
-          if (mounted) {
-            setState(() {
-              _zhFileNames[f.fileId] = res[0];
-              if (res[1].isNotEmpty) _zhFileDescs[f.fileId] = res[1];
-            });
-          }
-        }),
-      );
-    }
+    final filesFuture = _translateFileList(
+      visibleFiles,
+      forceRetry: forceRetry,
+    );
 
-    // 3. 并发按区块翻译详情长文（代码块原样保留不送机翻，折叠块保留独立展开结构）
-    if (blocks.isNotEmpty) {
-      setState(() => _translatingLongText = true);
-      await Future.wait(
-        List.generate(blocks.length, (i) async {
+    // 3. 结构化详情长文打包批量翻译（跳过代码块，保留折叠块与列表结构）
+    final longTextFuture = _translateLongTextBlocks(
+      blocks,
+      forceRetry: forceRetry,
+    );
+
+    await Future.wait([filesFuture, longTextFuture]);
+  }
+
+  /// 批量翻译指定文件列表的名称与说明（主文件 / 可选文件 / 历史版本均复用）
+  Future<void> _translateFileList(
+    List<ModFile> targetFiles, {
+    bool forceRetry = false,
+  }) async {
+    if (targetFiles.isEmpty) return;
+    if (mounted) setState(() => _translatingFiles = true);
+    try {
+      if (forceRetry) {
+        widget.translationService.resetCooldowns();
+      }
+      final inputs = <String>[];
+      final cleanDescs = <String>[];
+      for (final f in targetFiles) {
+        final desc = BbcodeParser.toReadableText(f.description);
+        cleanDescs.add(desc);
+        inputs.add(f.name);
+        inputs.add(desc);
+      }
+      final results = await widget.translationService.translateBatchToZh(
+        inputs,
+        forceRetry: forceRetry,
+      );
+      if (!mounted) return;
+      setState(() {
+        for (int i = 0; i < targetFiles.length; i++) {
+          final file = targetFiles[i];
+          final nameIdx = i * 2;
+          final descIdx = i * 2 + 1;
+          if (nameIdx < results.length && results[nameIdx].isNotEmpty) {
+            _zhFileNames[file.fileId] = results[nameIdx];
+          }
+          if (descIdx < results.length &&
+              cleanDescs[i].isNotEmpty &&
+              results[descIdx].isNotEmpty) {
+            _zhFileDescs[file.fileId] = results[descIdx];
+          }
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _translatingFiles = false);
+    }
+  }
+
+  /// 批量打包翻译详情长文的全部结构化区块（自动跳过代码块，保留折叠与列表层次）
+  Future<void> _translateLongTextBlocks(
+    List<BbcodeBlock> blocks, {
+    bool forceRetry = false,
+  }) async {
+    if (blocks.isEmpty) return;
+    if (mounted) setState(() => _translatingLongText = true);
+    try {
+      if (forceRetry) {
+        widget.translationService.resetCooldowns();
+      }
+      // 收集全部待翻文本并记录对应位置，统一打包成极少数批量 POST 请求
+      final textsToTranslate = <String>[];
+      final blockMap = <({int blockIdx, String kind, int itemIdx})>[];
+
+      for (int i = 0; i < blocks.length; i++) {
+        final b = blocks[i];
+        if (b.type == BbcodeBlockType.code) {
+          _zhBlocks[i] = b;
+          continue;
+        }
+        if (b.type == BbcodeBlockType.spoiler) {
+          if (b.title != null && b.title!.trim().isNotEmpty) {
+            blockMap.add((blockIdx: i, kind: 'spoiler_title', itemIdx: 0));
+            textsToTranslate.add(b.title!);
+          }
+          blockMap.add((blockIdx: i, kind: 'spoiler_body', itemIdx: 0));
+          textsToTranslate.add(b.content);
+          continue;
+        }
+        if (b.type == BbcodeBlockType.bulletList) {
+          for (int k = 0; k < b.items.length; k++) {
+            blockMap.add((blockIdx: i, kind: 'bullet', itemIdx: k));
+            textsToTranslate.add(b.items[k]);
+          }
+          continue;
+        }
+        blockMap.add((blockIdx: i, kind: 'content', itemIdx: 0));
+        textsToTranslate.add(b.content);
+      }
+
+      if (textsToTranslate.isEmpty) return;
+
+      final translated = await widget.translationService.translateBatchToZh(
+        textsToTranslate,
+        forceRetry: forceRetry,
+      );
+      if (!mounted) return;
+
+      final spoilerTitles = <int, String>{};
+      final spoilerBodies = <int, String>{};
+      final bulletItems = <int, List<String>>{};
+      final plainContents = <int, String>{};
+
+      for (int idx = 0; idx < blockMap.length && idx < translated.length; idx++) {
+        final meta = blockMap[idx];
+        final tr = translated[idx];
+        switch (meta.kind) {
+          case 'spoiler_title':
+            spoilerTitles[meta.blockIdx] = tr;
+            break;
+          case 'spoiler_body':
+            spoilerBodies[meta.blockIdx] = tr;
+            break;
+          case 'bullet':
+            bulletItems
+                .putIfAbsent(
+                  meta.blockIdx,
+                  () => List<String>.from(blocks[meta.blockIdx].items),
+                )[meta.itemIdx] = tr;
+            break;
+          case 'content':
+            plainContents[meta.blockIdx] = tr;
+            break;
+        }
+      }
+
+      setState(() {
+        for (int i = 0; i < blocks.length; i++) {
           final b = blocks[i];
           if (b.type == BbcodeBlockType.code) {
             _zhBlocks[i] = b;
-            return;
-          }
-          if (b.type == BbcodeBlockType.spoiler) {
-            final res = await Future.wait([
-              b.title != null
-                  ? widget.translationService.translateToZh(b.title!)
-                  : Future.value('折叠内容（点击展开）'),
-              widget.translationService.translateToZh(b.content),
-            ]);
+          } else if (b.type == BbcodeBlockType.spoiler) {
             _zhBlocks[i] = BbcodeBlock(
               type: BbcodeBlockType.spoiler,
-              title: res[0],
-              content: res[1],
+              title: spoilerTitles[i] ?? b.title ?? '折叠内容（点击展开）',
+              content: spoilerBodies[i] ?? b.content,
             );
-            return;
-          }
-          if (b.type == BbcodeBlockType.bulletList) {
-            final zhItems =
-                await widget.translationService.translateBatchToZh(b.items);
+          } else if (b.type == BbcodeBlockType.bulletList) {
+            final items = bulletItems[i] ?? b.items;
             _zhBlocks[i] = BbcodeBlock(
               type: BbcodeBlockType.bulletList,
-              content: zhItems.join('\n'),
-              items: zhItems,
+              content: items.join('\n'),
+              items: items,
             );
-            return;
+          } else {
+            _zhBlocks[i] = BbcodeBlock(
+              type: b.type,
+              content: plainContents[i] ?? b.content,
+            );
           }
-          final zhText = await widget.translationService.translateToZh(b.content);
-          _zhBlocks[i] = BbcodeBlock(type: b.type, content: zhText);
-        }),
-      );
-      if (mounted) {
-        setState(() => _translatingLongText = false);
-      }
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _translatingLongText = false);
     }
   }
 
@@ -1042,6 +1155,36 @@ class _ModDetailPageState extends State<ModDetailPage> {
                             ),
                           ),
                           const Spacer(),
+                          IconButton(
+                            tooltip: '重新翻译介绍',
+                            visualDensity: VisualDensity.compact,
+                            icon: _translatingLongText
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.translate_rounded, size: 17),
+                            onPressed: _translatingLongText
+                                ? null
+                                : () {
+                                    setState(
+                                      () => _showOriginalLongText = false,
+                                    );
+                                    _runAutoTranslations(
+                                      mod,
+                                      BbcodeParser.extractKeyHighlights(
+                                        mod.summary,
+                                        mod.description,
+                                      ),
+                                      _rawBlocks,
+                                      _files,
+                                      forceRetry: true,
+                                    );
+                                  },
+                          ),
                           SegmentedButton<bool>(
                             segments: const [
                               ButtonSegment(
@@ -1055,7 +1198,16 @@ class _ModDetailPageState extends State<ModDetailPage> {
                             ],
                             selected: {_showOriginalLongText},
                             onSelectionChanged: (s) {
-                              setState(() => _showOriginalLongText = s.first);
+                              final wantOriginal = s.first;
+                              setState(
+                                () => _showOriginalLongText = wantOriginal,
+                              );
+                              if (!wantOriginal &&
+                                  _zhBlocks.isEmpty &&
+                                  _rawBlocks.isNotEmpty &&
+                                  !_translatingLongText) {
+                                _translateLongTextBlocks(_rawBlocks);
+                              }
                             },
                             style: const ButtonStyle(
                               visualDensity: VisualDensity.compact,
@@ -1132,7 +1284,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
                             ),
                           ),
                           const Spacer(),
-                          if (isPremium)
+                          if (isPremium) ...[
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 7,
@@ -1151,8 +1303,104 @@ class _ModDetailPageState extends State<ModDetailPage> {
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 4),
+                          ],
+                          IconButton(
+                            tooltip: '重新翻译文件列表',
+                            visualDensity: VisualDensity.compact,
+                            icon: _translatingFiles
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.translate_rounded, size: 17),
+                            onPressed: _translatingFiles
+                                ? null
+                                : () {
+                                    setState(() => _showOriginalFiles = false);
+                                    _translateFileList(
+                                      _showOldFiles
+                                          ? [...mainFiles, ...oldFiles]
+                                          : mainFiles,
+                                      forceRetry: true,
+                                    );
+                                  },
+                          ),
+                          SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(
+                                value: false,
+                                label: Text('中文', style: TextStyle(fontSize: 11)),
+                              ),
+                              ButtonSegment(
+                                value: true,
+                                label: Text('原文', style: TextStyle(fontSize: 11)),
+                              ),
+                            ],
+                            selected: {_showOriginalFiles},
+                            onSelectionChanged: (s) {
+                              final wantOriginal = s.first;
+                              setState(() => _showOriginalFiles = wantOriginal);
+                              if (!wantOriginal && !_translatingFiles) {
+                                final missing = (_showOldFiles
+                                        ? [...mainFiles, ...oldFiles]
+                                        : mainFiles)
+                                    .where((f) => !_zhFileNames.containsKey(f.fileId))
+                                    .toList();
+                                if (missing.isNotEmpty) {
+                                  _translateFileList(missing);
+                                }
+                              }
+                            },
+                            style: const ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
                         ],
                       ),
+                      if (_translatingFiles && !_showOriginalFiles) ...[
+                        const SizedBox(height: 6),
+                        const LinearProgressIndicator(minHeight: 2),
+                      ],
+                      if (mainFiles.length > 1) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.primaryContainer
+                                .withValues(alpha: 0.35),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.tips_and_updates_outlined,
+                                size: 14,
+                                color: theme.colorScheme.primary,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '选版提示：优先下载带「主文件·推荐」标签的版本；「可选文件」为扩展/农场/画风变体，请按中文说明按需加装（同名风格或农场地图一般只需任选其一）。',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    height: 1.4,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       if (_loading && _files.isEmpty)
                         const Padding(
@@ -1165,12 +1413,39 @@ class _ModDetailPageState extends State<ModDetailPage> {
                           child: Text('暂无可用主文件，请点击右上角在 N 网原页查看。'),
                         )
                       else
-                        ...mainFiles.map(_buildFileRow),
+                        ...() {
+                          final primaryFileId = mainFiles
+                              .where(
+                                (f) =>
+                                    f.isPrimary ||
+                                    f.category.toUpperCase() == 'MAIN',
+                              )
+                              .map((f) => f.fileId)
+                              .firstOrNull;
+                          return mainFiles.map(
+                            (f) => _buildFileRow(
+                              f,
+                              isRecommended: f.fileId == primaryFileId,
+                            ),
+                          );
+                        }(),
                       if (oldFiles.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         TextButton.icon(
-                          onPressed: () =>
-                              setState(() => _showOldFiles = !_showOldFiles),
+                          onPressed: () {
+                            final nextShow = !_showOldFiles;
+                            setState(() => _showOldFiles = nextShow);
+                            if (nextShow && !_showOriginalFiles) {
+                              final untranslatedOld = oldFiles
+                                  .where(
+                                    (f) => !_zhFileNames.containsKey(f.fileId),
+                                  )
+                                  .toList();
+                              if (untranslatedOld.isNotEmpty) {
+                                _translateFileList(untranslatedOld);
+                              }
+                            }
+                          },
                           icon: Icon(
                             _showOldFiles
                                 ? Icons.expand_less
@@ -1184,7 +1459,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
                             style: const TextStyle(fontSize: 12.5),
                           ),
                         ),
-                        if (_showOldFiles) ...oldFiles.map(_buildFileRow),
+                        if (_showOldFiles)
+                          ...oldFiles.map(
+                            (f) => _buildFileRow(f, isRecommended: false),
+                          ),
                       ],
                     ],
                   ),
@@ -2490,7 +2768,8 @@ class _ModDetailPageState extends State<ModDetailPage> {
     );
   }
 
-  Widget _buildFileRow(ModFile file) {
+  Widget _buildFileRow(ModFile file, {bool isRecommended = false}) {
+    final theme = Theme.of(context);
     final activeTask = _mod != null
         ? widget.downloadManager.findActiveTask(_mod!.modId, file.fileId)
         : null;
@@ -2503,63 +2782,114 @@ class _ModDetailPageState extends State<ModDetailPage> {
           )
         : '';
 
-    final zhName = _zhFileNames[file.fileId];
-    final zhDesc = _zhFileDescs[file.fileId];
+    final zhName = _showOriginalFiles ? null : _zhFileNames[file.fileId];
+    final zhDesc = _showOriginalFiles ? null : _zhFileDescs[file.fileId];
     final rawDesc = BbcodeParser.toReadableText(file.description);
+    final shownDesc =
+        (zhDesc != null && zhDesc.isNotEmpty) ? zhDesc : rawDesc;
+    final isExpanded = _expandedFileDescIds.contains(file.fileId);
+    final isLongDesc =
+        shownDesc.length > 90 || shownDesc.split('\n').length > 3;
+
+    final upperCat = file.category.toUpperCase();
+    final Color badgeBg;
+    final Color badgeFg;
+    final String badgeText;
+    if (isRecommended) {
+      badgeBg = const Color(0xFF1B8A5A);
+      badgeFg = Colors.white;
+      badgeText = '主文件 · 推荐';
+    } else if (upperCat == 'MAIN') {
+      badgeBg = theme.colorScheme.primaryContainer;
+      badgeFg = theme.colorScheme.onPrimaryContainer;
+      badgeText = '主文件';
+    } else if (upperCat == 'UPDATE') {
+      badgeBg = Colors.blue.withValues(alpha: 0.14);
+      badgeFg = Colors.blue.shade800;
+      badgeText = '更新补丁';
+    } else if (upperCat == 'OPTIONAL') {
+      badgeBg = const Color(0xFFD97706).withValues(alpha: 0.14);
+      badgeFg = const Color(0xFFB45309);
+      badgeText = '可选文件';
+    } else {
+      badgeBg = theme.colorScheme.surfaceContainerHighest;
+      badgeFg = theme.colorScheme.onSurfaceVariant;
+      badgeText = file.categoryLabel;
+    }
 
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
+        color: isRecommended
+            ? const Color(0xFF1B8A5A).withValues(alpha: 0.04)
+            : null,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant,
+          color: isRecommended
+              ? const Color(0xFF1B8A5A).withValues(alpha: 0.45)
+              : theme.colorScheme.outlineVariant,
+          width: isRecommended ? 1.2 : 1,
         ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                child: Text(
-                  file.categoryLabel,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: Theme.of(context).colorScheme.onPrimaryContainer,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      zhName != null && zhName.isNotEmpty ? zhName : file.name,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                      ),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeBg,
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            badgeText,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: badgeFg,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          zhName != null && zhName.isNotEmpty
+                              ? zhName
+                              : file.name,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
                     ),
-                    if (zhName != null && zhName != file.name)
+                    if (zhName != null && zhName != file.name) ...[
+                      const SizedBox(height: 2),
                       Text(
                         file.name,
                         style: TextStyle(
                           fontSize: 10.5,
-                          color: Theme.of(context).colorScheme.outline,
+                          color: theme.colorScheme.outline,
                         ),
                       ),
+                    ],
                   ],
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               SizedBox(
                 height: 30,
                 child: FilledButton.icon(
@@ -2600,17 +2930,44 @@ class _ModDetailPageState extends State<ModDetailPage> {
             '版本：${file.version.isEmpty ? '-' : file.version} · ${file.formattedSize}${dateStr.isNotEmpty ? ' · $dateStr' : ''}',
             style: TextStyle(
               fontSize: 11,
-              color: Theme.of(context).colorScheme.outline,
+              color: theme.colorScheme.outline,
             ),
           ),
-          if (rawDesc.isNotEmpty) ...[
-            const SizedBox(height: 4),
+          if (shownDesc.isNotEmpty) ...[
+            const SizedBox(height: 5),
             Text(
-              zhDesc != null && zhDesc.isNotEmpty ? zhDesc : rawDesc,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12, height: 1.4),
+              shownDesc,
+              maxLines: isExpanded ? null : 4,
+              overflow: isExpanded ? null : TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, height: 1.45),
             ),
+            if (isLongDesc)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(4),
+                  onTap: () {
+                    setState(() {
+                      if (isExpanded) {
+                        _expandedFileDescIds.remove(file.fileId);
+                      } else {
+                        _expandedFileDescIds.add(file.fileId);
+                      }
+                    });
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Text(
+                      isExpanded ? '收起说明 ▴' : '展开完整说明 ▾',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
           if (isDownloading) ...[
             const SizedBox(height: 6),

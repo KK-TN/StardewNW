@@ -9,6 +9,7 @@ import 'package:stardew_nw/services/mod_conflict_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
+import 'package:stardew_nw/services/translation_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
 import 'package:stardew_nw/utils/bbcode_parser.dart';
 
@@ -665,6 +666,41 @@ Fixed a crash in 1.6.
       );
       expect(combineHits.any((h) => h.conflictingNexusId == 10200), isTrue);
       expect(combineHits.any((h) => h.conflictingNexusId == 859), isTrue);
+    });
+  });
+
+  group('TranslationService 多格式批量响应解析测试', () {
+    test('能正确解析 sl=auto 二维数组、sl=zh-CN 一维数组，并拦截 Google Sorry HTML 风控页', () {
+      // 1. sl=auto 多条批量返回：[["译文1","en"], ["译文2","en"]]
+      final autoBatch = TranslationService.parseGoogleClientTResponse(
+        [
+          ['沉浸式农场 2 重制版', 'en'],
+          ['爷爷的农场', 'en'],
+          ['边境农场', 'en'],
+        ],
+        3,
+      );
+      expect(autoBatch, ['沉浸式农场 2 重制版', '爷爷的农场', '边境农场']);
+
+      // 2. sl=zh-CN 指定源语言返回一维数组：["Backpack upgrade", "Automatic fishing"]
+      final enBatch = TranslationService.parseGoogleClientTResponse(
+        ['Backpack upgrade', 'Automatic fishing'],
+        2,
+      );
+      expect(enBatch, ['Backpack upgrade', 'Automatic fishing']);
+
+      // 3. Google 风控 HTML Sorry 页必须返回 null，触发自动切换备用线路
+      final sorryHtml = TranslationService.parseGoogleClientTResponse(
+        '<html><head><title>Sorry...</title></head><body>429</body></html>',
+        1,
+      );
+      expect(sorryHtml, isNull);
+
+      // 4. 纯 URL 与已是中文的文本跳过翻译
+      final svc = TranslationService(Dio());
+      expect(svc.isMostlyChinese('(https://twitter.com/FlashShifter)'), isTrue);
+      expect(svc.isMostlyChinese('星露谷物语扩展主文件'), isTrue);
+      expect(svc.isMostlyChinese('Immersive Farm 2 Remastered'), isFalse);
     });
   });
 }
