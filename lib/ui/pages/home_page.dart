@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import '../../models/mod_models.dart';
 import '../../services/account_sync_service.dart';
+import '../../services/announcement_service.dart';
 import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
@@ -27,6 +28,7 @@ class HomePage extends StatefulWidget {
     required this.downloadManager,
     required this.accountSyncService,
     required this.updateService,
+    required this.announcementService,
   });
 
   final SettingsService settingsService;
@@ -37,6 +39,7 @@ class HomePage extends StatefulWidget {
   final DownloadManagerService downloadManager;
   final AccountSyncService accountSyncService;
   final AppUpdateService updateService;
+  final AnnouncementService announcementService;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -57,6 +60,7 @@ class _HomePageState extends State<HomePage> {
   bool _loading = false;
   bool _loadingMore = false;
   String? _errorMsg;
+  int _lastForcedPopupId = 0;
   final ScrollController _scrollController = ScrollController();
 
   @override
@@ -67,7 +71,9 @@ class _HomePageState extends State<HomePage> {
     widget.compatService.addListener(_onServiceChanged);
     widget.downloadManager.addListener(_onServiceChanged);
     widget.updateService.addListener(_onServiceChanged);
+    widget.announcementService.addListener(_onAnnouncementChanged);
     _fetchFirstPage();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowForcedAnnouncement());
   }
 
   @override
@@ -78,11 +84,198 @@ class _HomePageState extends State<HomePage> {
     widget.compatService.removeListener(_onServiceChanged);
     widget.downloadManager.removeListener(_onServiceChanged);
     widget.updateService.removeListener(_onServiceChanged);
+    widget.announcementService.removeListener(_onAnnouncementChanged);
     super.dispose();
   }
 
   void _onServiceChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _onAnnouncementChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _maybeShowForcedAnnouncement();
+  }
+
+  /// 仅当作者在云端公告显式设置 forcePopup=true 且用户未读时，自动弹出一次公告窗口；
+  /// 默认情况（forcePopup=false）绝不强制弹出，只在「公告」按钮亮小红点提醒。
+  void _maybeShowForcedAnnouncement() {
+    if (!mounted || !widget.announcementService.shouldForcePopup) return;
+    final latest = widget.announcementService.latestAnnouncement;
+    if (latest == null || latest.id == _lastForcedPopupId) return;
+    _lastForcedPopupId = latest.id;
+    _openAnnouncementDialog();
+  }
+
+  Future<void> _openAnnouncementDialog() async {
+    await widget.announcementService.markLatestRead();
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.announcementService,
+        builder: (ctx, _) {
+          final theme = Theme.of(ctx);
+          final list = widget.announcementService.announcements;
+          final latest = widget.announcementService.latestAnnouncement;
+          final older = list.length > 1 ? list.sublist(1) : <AppAnnouncement>[];
+          return AlertDialog(
+            title: Row(
+              children: [
+                Icon(
+                  Icons.campaign_rounded,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                const Expanded(child: Text('星露谷NW 公告栏')),
+                IconButton(
+                  tooltip: '刷新最新公告',
+                  icon: widget.announcementService.isRefreshing
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 19),
+                  onPressed: widget.announcementService.isRefreshing
+                      ? null
+                      : () async {
+                          await widget.announcementService
+                              .refreshInBackground();
+                          await widget.announcementService.markLatestRead();
+                        },
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 460,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 440),
+                child: SingleChildScrollView(
+                  child: latest == null
+                      ? const Text('暂无公告')
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primaryContainer,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    latest.tag,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color:
+                                          theme.colorScheme.onPrimaryContainer,
+                                    ),
+                                  ),
+                                ),
+                                if (latest.date.isNotEmpty)
+                                  Text(
+                                    latest.date,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: theme.colorScheme.outline,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              latest.title,
+                              style: const TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surfaceContainerHighest
+                                    .withValues(alpha: 0.45),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: SelectableText(
+                                latest.content,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.6,
+                                ),
+                              ),
+                            ),
+                            if (older.isNotEmpty) ...[
+                              const SizedBox(height: 12),
+                              Text(
+                                '往期公告',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: theme.colorScheme.outline,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              ...older.map(
+                                (item) => ExpansionTile(
+                                  tilePadding: EdgeInsets.zero,
+                                  dense: true,
+                                  title: Text(
+                                    item.title,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  subtitle: item.date.isNotEmpty
+                                      ? Text(
+                                          item.date,
+                                          style: const TextStyle(fontSize: 10.5),
+                                        )
+                                      : null,
+                                  children: [
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 8),
+                                      child: SelectableText(
+                                        item.content,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          height: 1.5,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+              ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('我知道了'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   void _onScroll() {
@@ -466,6 +659,9 @@ class _HomePageState extends State<HomePage> {
                           }
                         },
                       ),
+                      const SizedBox(width: 6),
+                      // 3. 公告按钮（位于热门赞赏右侧；默认仅在未读时显示小红点，不强制弹出）
+                      _buildAnnouncementButton(context),
                       const Spacer(),
                       if (_totalCount > 0)
                         Text(
@@ -582,6 +778,51 @@ class _HomePageState extends State<HomePage> {
                           ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildAnnouncementButton(BuildContext context) {
+    final hasUnread = widget.announcementService.hasUnread;
+    final theme = Theme.of(context);
+    return Badge(
+      isLabelVisible: hasUnread,
+      smallSize: 7,
+      backgroundColor: Colors.redAccent,
+      offset: const Offset(-2, 2),
+      child: Material(
+        color: theme.cardColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: theme.colorScheme.outlineVariant),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _openAnnouncementDialog,
+          child: SizedBox(
+            height: 30,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.campaign_outlined,
+                    size: 15,
+                    color: hasUnread
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 4),
+                  const Text(
+                    '公告',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

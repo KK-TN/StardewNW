@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'services/account_sync_service.dart';
+import 'services/announcement_service.dart';
 import 'services/app_update_service.dart';
 import 'services/download_manager_service.dart';
 import 'services/mod_installer_service.dart';
@@ -32,10 +33,13 @@ Future<void> main() async {
     apiService: apiService,
   );
   final updateService = AppUpdateService(apiService.dio);
+  final announcementService = AnnouncementService(apiService.dio);
+  await announcementService.init();
 
-  // 后台异步加载翻译缓存、SMAPI 兼容性库；延迟 2 秒静默检查新版本（仅亮小红点不弹窗打扰）
+  // 后台异步加载翻译缓存、SMAPI 兼容性库、云端公告；延迟 2 秒静默检查新版本（仅亮小红点不弹窗打扰）
   await translationService.init();
   compatService.init();
+  announcementService.refreshInBackground();
   Future.delayed(const Duration(seconds: 2), () {
     updateService.checkInBackground();
   });
@@ -54,6 +58,7 @@ Future<void> main() async {
       downloadManager: downloadManager,
       accountSyncService: accountSyncService,
       updateService: updateService,
+      announcementService: announcementService,
     ),
   );
 }
@@ -70,6 +75,7 @@ class StardewNwApp extends StatelessWidget {
     required this.downloadManager,
     required this.accountSyncService,
     required this.updateService,
+    required this.announcementService,
   });
 
   final SettingsService settingsService;
@@ -80,6 +86,7 @@ class StardewNwApp extends StatelessWidget {
   final DownloadManagerService downloadManager;
   final AccountSyncService accountSyncService;
   final AppUpdateService updateService;
+  final AnnouncementService announcementService;
 
   @override
   Widget build(BuildContext context) {
@@ -115,6 +122,7 @@ class StardewNwApp extends StatelessWidget {
             downloadManager: downloadManager,
             accountSyncService: accountSyncService,
             updateService: updateService,
+            announcementService: announcementService,
           ),
         );
       },

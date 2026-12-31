@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stardew_nw/models/mod_models.dart';
+import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
@@ -316,6 +317,53 @@ Fixed a crash in 1.6.
       // 来自另一台设备的文件在当前磁盘不存在，localPath 应被置空为云端记录以便前端引导重下
       final syncedSve = svc.downloads.firstWhere((d) => d.modId == 3753);
       expect(syncedSve.localPath, isEmpty);
+    });
+  });
+
+  group('AnnouncementService 动态公告红点与强弹控制测试', () {
+    test('默认不强制弹窗仅亮小红点，读后熄灭；显式设置 forcePopup=true 时触发一次强弹', () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = AnnouncementService(Dio());
+      await svc.init();
+
+      // 首次启动含首期默认公告（id=1, forcePopup=false）：亮小红点但不强弹
+      expect(svc.hasUnread, isTrue);
+      expect(svc.shouldForcePopup, isFalse);
+
+      // 用户点击阅读后小红点立刻熄灭
+      await svc.markLatestRead();
+      expect(svc.hasUnread, isFalse);
+      expect(svc.shouldForcePopup, isFalse);
+
+      // 模拟云端下发新公告 id=2（默认 forcePopup=false）：重新亮小红点，依然不强弹
+      svc.applyPayloadJsonForTest('''
+{
+  "latestId": 2,
+  "announcements": [
+    { "id": 2, "title": "普通更新通知", "date": "2027-01-01", "tag": "通知", "forcePopup": false, "content": "Hello" },
+    { "id": 1, "title": "旧公告", "date": "2026-12-31", "tag": "须知", "forcePopup": false, "content": "Old" }
+  ]
+}
+''');
+      expect(svc.hasUnread, isTrue);
+      expect(svc.shouldForcePopup, isFalse);
+      await svc.markLatestRead();
+      expect(svc.hasUnread, isFalse);
+
+      // 模拟作者特意强调的紧急公告 id=3（forcePopup=true）：同时亮红点并触发强弹，读后关闭
+      svc.applyPayloadJsonForTest('''
+{
+  "latestId": 3,
+  "announcements": [
+    { "id": 3, "title": "重要修复提醒", "date": "2027-01-02", "tag": "重要", "forcePopup": true, "content": "Important" }
+  ]
+}
+''');
+      expect(svc.hasUnread, isTrue);
+      expect(svc.shouldForcePopup, isTrue);
+      await svc.markLatestRead();
+      expect(svc.hasUnread, isFalse);
+      expect(svc.shouldForcePopup, isFalse);
     });
   });
 }
