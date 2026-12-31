@@ -23,7 +23,7 @@
   </a>
 </p>
 
-[快速下载](#-快速下载与安装) · [核心特性](#-核心特性) · [安卓 SMAPI 适配](#-android-端适配-smapi-手机版) · [常见问题](#-常见问题-faq) · [自行编译](#-本地开发与自行编译)
+[快速下载](#-快速下载与安装) · [核心特性](#-核心特性) · [安卓 SMAPI 适配](#-android-手机端适配-smapi-手机版-16) · [常见问题](#-常见问题-faq) · [赞助支持](#-赞助与打赏)
 
 </div>
 
@@ -168,6 +168,28 @@ flutter build windows --release
 - 数据接口与模组资源版权归 **[Nexus Mods](https://www.nexusmods.com/stardewvalley)** 及各 MOD 原作者所有，本客户端仅作为第三方浏览与辅助管理工具，不托管、不二次分发任何 MOD 文件。
 - 兼容性数据源自 Pathoschild 维护的 **[SmapiCompatibilityList](https://github.com/Pathoschild/SmapiCompatibilityList)**。
 - Android 手机版适配参考了 **[NRTnarathip/SMAPI-Android-Launcher](https://github.com/NRTnarathip/SMAPI-Android-Launcher)** 的官方目录与安装规范，免 Root 目录读写依托开源项目 **[Shizuku](https://github.com/RikkaApps/Shizuku)**。
+
+## 🍺 赞助与打赏
+
+**星露谷NW** 坚持永久开源免费、零广告、零后端收费。如果这个工具帮你在星露谷找 MOD、装 MOD 省下了大量时间和精力，欢迎点右上角 **Star ⭐** 支持一下，或者请开发者喝杯星之果实酒吧的啤酒 🍺！
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="260">
+        <img src="docs/sponsor/wechat.jpg" width="220" alt="微信赞赏码" /><br />
+        <b>💚 微信赞赏</b>
+      </td>
+      <td align="center" width="260">
+        <img src="docs/sponsor/alipay.jpg" width="220" alt="支付宝收款码" /><br />
+        <b>💙 支付宝打赏</b>
+      </td>
+    </tr>
+  </table>
+  <p><i>每一份支持都是持续维护与适配新版星露谷的最大动力，感谢各位农场主！🌱</i></p>
+</div>
+
+---
 
 ## 📄 开源协议
 

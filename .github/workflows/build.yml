@@ -3,6 +3,11 @@ name: Build StardewNW (Windows & Android)
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/FUNDING.yml'
     tags: [ 'v*' ]
   workflow_dispatch:
 
