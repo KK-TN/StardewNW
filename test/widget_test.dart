@@ -5,6 +5,7 @@ import 'package:stardew_nw/models/mod_models.dart';
 import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
+import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
@@ -489,6 +490,24 @@ Fixed a crash in 1.6.
         ).state,
         RequirementInstallState.installed,
       );
+    });
+  });
+
+  group('NexusApiService 相似 MOD 主题关键词提取测试', () {
+    test('能过滤通用停用词并提取出最具区分度的核心主题词', () {
+      final kw1 = NexusApiService.extractSimilarityKeywords(
+        'The Return Of More Backpack Upgrades (CP 1.6)',
+      );
+      expect(kw1, containsAll(['Backpack', 'Upgrades']));
+      expect(kw1.length, 2);
+
+      final kw2 = NexusApiService.extractSimilarityKeywords('Better Ranching');
+      expect(kw2, ['Ranching']);
+
+      final kw3 = NexusApiService.extractSimilarityKeywords(
+        'NPC Map Locations',
+      );
+      expect(kw3.first, 'Locations');
     });
   });
 }

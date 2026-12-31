@@ -125,6 +125,136 @@ class NexusApiService {
     return ModPageResult(mods: list, totalCount: totalCount);
   }
 
+  /// 从 MOD 英文名中提取最具主题区分度的 1~2 个核心关键词（供「类似 MOD」推荐检索）
+  static List<String> extractSimilarityKeywords(String rawName) {
+    final cleaned = rawName
+        .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+        .replaceAll(RegExp(r'\[[^\]]*\]'), ' ')
+        .replaceAll(RegExp(r'[^a-zA-Z0-9\s]'), ' ');
+    const stopWords = {
+      'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'your',
+      'are', 'not', 'all', 'new', 'old', 'mod', 'mods', 'stardew', 'valley',
+      'sdv', 'smapi', 'content', 'patcher', 'patch', 'patches', 'updated',
+      'update', 'return', 'better', 'more', 'most', 'custom', 'framework',
+      'redux', 'remake', 'revised', 'reborn', 'version', 'pack', 'packs',
+      'collection', 'simple', 'easy', 'enhanced', 'improved', 'extended',
+      'expanded', 'official', 'unofficial', 'fixed', 'fix', 'fixes', 'menu',
+      'config', 'generic', 'api', 'core', 'lib', 'library', 'helper',
+      'overhaul', 'reimagined', 'retexture', 'recolor', 'style', 'edition',
+      'plus', 'pro', 'lite', 'mini', 'mega', 'super', 'ultra', 'continued',
+      'fork', 'port', 'compatible', 'compatibility', '1.6', '1.5',
+    };
+    const shortTopicWords = {
+      'npc', 'map', 'pet', 'cat', 'dog', 'hat', 'bed', 'hud', 'gem', 'bee',
+      'pig', 'cow', 'ore', 'axe', 'hoe', 'ui', 'xp', 'bus', 'car', 'bar',
+    };
+
+    final tokens = <String>[];
+    final seen = <String>{};
+    for (final raw in cleaned.split(RegExp(r'\s+'))) {
+      final t = raw.trim();
+      if (t.isEmpty) continue;
+      final lower = t.toLowerCase();
+      if (RegExp(r'^\d+(\.\d+)*$').hasMatch(lower)) continue;
+      if (stopWords.contains(lower)) continue;
+      if (lower.length < 4 && !shortTopicWords.contains(lower)) continue;
+      if (seen.add(lower)) {
+        tokens.add(t);
+      }
+    }
+    // 优先长度更具体、区分度更高的主题词，取前 2 个
+    tokens.sort((a, b) => b.length.compareTo(a.length));
+    return tokens.take(2).toList();
+  }
+
+  /// 智能搜索与当前 MOD 相似的 MOD（主题关键词多路召回 + 同精确细分分类兜底 + 相关性综合排序）
+  Future<List<NexusMod>> fetchSimilarMods(
+    NexusMod target, {
+    int limit = 16,
+  }) async {
+    final keywords = extractSimilarityKeywords(target.name);
+    final futures = <Future<({String source, List<NexusMod> mods})>>[];
+
+    if (keywords.isNotEmpty) {
+      futures.add(
+        fetchMods(
+          keyword: keywords[0],
+          sort: ModSortOption.endorsements,
+          count: 14,
+        )
+            .then((r) => (source: 'kw1', mods: r.mods))
+            .catchError((_) => (source: 'kw1', mods: const <NexusMod>[])),
+      );
+    }
+    if (keywords.length >= 2) {
+      futures.add(
+        fetchMods(
+          keyword: keywords[1],
+          sort: ModSortOption.endorsements,
+          count: 10,
+        )
+            .then((r) => (source: 'kw2', mods: r.mods))
+            .catchError((_) => (source: 'kw2', mods: const <NexusMod>[])),
+      );
+    }
+    if (target.categoryName.trim().isNotEmpty) {
+      final exactCatGroup = ModCategoryGroup(
+        id: 'exact_similar',
+        label: target.categoryName,
+        iconName: 'category',
+        nexusCategories: [target.categoryName],
+      );
+      futures.add(
+        fetchMods(
+          categoryGroup: exactCatGroup,
+          sort: ModSortOption.endorsements,
+          count: 18,
+        )
+            .then((r) => (source: 'cat', mods: r.mods))
+            .catchError((_) => (source: 'cat', mods: const <NexusMod>[])),
+      );
+    }
+
+    if (futures.isEmpty) return const [];
+    final batches = await Future.wait(futures);
+
+    final byId = <int, NexusMod>{};
+    final scores = <int, int>{};
+    final targetCatLower = target.categoryName.trim().toLowerCase();
+    final targetAuthorLower = target.author.trim().toLowerCase();
+
+    for (final batch in batches) {
+      final baseScore = switch (batch.source) {
+        'kw1' => 100,
+        'kw2' => 60,
+        _ => 30,
+      };
+      for (final m in batch.mods) {
+        if (m.modId <= 0 || m.modId == target.modId) continue;
+        byId[m.modId] = m;
+        int add = baseScore;
+        if (targetCatLower.isNotEmpty &&
+            m.categoryName.trim().toLowerCase() == targetCatLower) {
+          add += 35;
+        }
+        if (targetAuthorLower.isNotEmpty &&
+            m.author.trim().toLowerCase() == targetAuthorLower) {
+          add += 20;
+        }
+        scores[m.modId] = (scores[m.modId] ?? 0) + add;
+      }
+    }
+
+    final ranked = byId.values.toList()
+      ..sort((a, b) {
+        final sa = scores[a.modId] ?? 0;
+        final sb = scores[b.modId] ?? 0;
+        if (sa != sb) return sb.compareTo(sa);
+        return b.endorsements.compareTo(a.endorsements);
+      });
+    return ranked.take(limit).toList();
+  }
+
   /// 按 MOD 编号精确获取完整详情（含完整描述、前置依赖列表）
   Future<NexusMod?> fetchModDetail(int modId) async {
     final query = '''

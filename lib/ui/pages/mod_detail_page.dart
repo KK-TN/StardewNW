@@ -80,7 +80,14 @@ class _ModDetailPageState extends State<ModDetailPage> {
   bool _showOriginalLongText = false;
   bool _translatingLongText = false;
   bool _showOldFiles = false;
-  int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖
+  int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖, 3: 类似推荐
+
+  // 相似 MOD 推荐懒加载状态与中文标题缓存
+  List<NexusMod> _similarMods = [];
+  final Map<int, String> _zhSimilarTitles = {};
+  bool _similarLoading = false;
+  bool _similarLoaded = false;
+  String? _similarError;
 
   @override
   void initState() {
@@ -163,6 +170,50 @@ class _ModDetailPageState extends State<ModDetailPage> {
     // 当下载管理刚完成下载或刚装入 SMAPI 时，自动静默同步刷新本地已装状态
     if (changed) {
       _refreshLocalInstalledScan(showFeedback: false);
+    }
+  }
+
+  Future<void> _loadSimilarMods({bool force = false}) async {
+    final mod = _mod;
+    if (mod == null) return;
+    if (_similarLoading) return;
+    if (_similarLoaded && !force) return;
+
+    setState(() {
+      _similarLoading = true;
+      _similarError = null;
+    });
+    try {
+      final list = await widget.apiService.fetchSimilarMods(mod, limit: 16);
+      if (!mounted) return;
+      setState(() {
+        _similarMods = list;
+        _similarLoaded = true;
+        _similarLoading = false;
+      });
+
+      // 开启自动翻译时后台并发翻译相似 MOD 标题
+      if (widget.settingsService.settings.autoTranslate && list.isNotEmpty) {
+        Future.wait(
+          list.map((item) async {
+            final cached = widget.translationService.getCached(item.name);
+            if (cached != null && cached.isNotEmpty) {
+              if (mounted) setState(() => _zhSimilarTitles[item.modId] = cached);
+              return;
+            }
+            final zh = await widget.translationService.translateToZh(item.name);
+            if (mounted && zh.isNotEmpty && zh != item.name) {
+              setState(() => _zhSimilarTitles[item.modId] = zh);
+            }
+          }),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _similarError = e.toString();
+        _similarLoading = false;
+      });
     }
   }
 
@@ -694,7 +745,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             _buildHeaderCard(context, mod, compat, isDesktopWide),
             const SizedBox(height: 8),
 
-            // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置）
+            // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置 / 类似）
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
@@ -711,6 +762,12 @@ class _ModDetailPageState extends State<ModDetailPage> {
                     2,
                     Icons.account_tree_outlined,
                     '前置 (${mod.requirements.length})',
+                  ),
+                  const SizedBox(width: 6),
+                  _buildDetailTabBox(
+                    3,
+                    Icons.hub_outlined,
+                    _similarLoaded ? '类似 (${_similarMods.length})' : '类似',
                   ),
                 ],
               ),
@@ -947,7 +1004,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
                   ),
                 ),
               ),
-            ] else ...[
+            ] else if (_selectedDetailTab == 2) ...[
               // 前置依赖选项卡
               Card(
                 child: Padding(
@@ -955,10 +1012,312 @@ class _ModDetailPageState extends State<ModDetailPage> {
                   child: _buildRequirementsSection(context, theme, mod),
                 ),
               ),
+            ] else ...[
+              // 类似 MOD 推荐选项卡（紧凑左图右文列表，点击后进入对应详情页查看更多）
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: _buildSimilarSection(context, theme, mod),
+                ),
+              ),
             ],
           ],
         ),
       ),
+    );
+  }
+
+  /// 渲染「类似 MOD」紧凑列表（左缩略小图 + 右标题与核心信息，点进去再看更多）
+  Widget _buildSimilarSection(
+    BuildContext context,
+    ThemeData theme,
+    NexusMod mod,
+  ) {
+    final keywords = NexusApiService.extractSimilarityKeywords(mod.name);
+    final installedIds = widget.settingsService.downloads
+        .where((d) => d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.hub_outlined,
+              color: theme.colorScheme.primary,
+              size: 17,
+            ),
+            const SizedBox(width: 6),
+            const Expanded(
+              child: Text(
+                '类似 MOD 推荐',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (keywords.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '主题: ${keywords.join(' / ')}',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            IconButton(
+              tooltip: '重新搜索相似 MOD',
+              visualDensity: VisualDensity.compact,
+              icon: _similarLoading
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 17),
+              onPressed: _similarLoading
+                  ? null
+                  : () => _loadSimilarMods(force: true),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        if (_similarLoading && _similarMods.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(strokeWidth: 2.5),
+                  SizedBox(height: 10),
+                  Text('正在为你自动匹配相似 MOD...', style: TextStyle(fontSize: 12)),
+                ],
+              ),
+            ),
+          )
+        else if (_similarError != null && _similarMods.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '搜索相似 MOD 失败：$_similarError',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton.tonal(
+                    onPressed: () => _loadSimilarMods(force: true),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else if (_similarMods.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 20),
+            child: Center(
+              child: Text('暂未找到高度相似的其他 MOD', style: TextStyle(fontSize: 12.5)),
+            ),
+          )
+        else
+          ListView.separated(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: _similarMods.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 7),
+            itemBuilder: (ctx, idx) {
+              final item = _similarMods[idx];
+              final compat = widget.compatService.lookupForMod(item);
+              final zhName = widget.settingsService.settings.autoTranslate
+                  ? _zhSimilarTitles[item.modId]
+                  : null;
+              final displayTitle =
+                  (zhName != null && zhName.isNotEmpty) ? zhName : item.name;
+              final selfState = InstalledModMatcher.matchRequirement(
+                req: ModRequirement(
+                  modId: item.modId,
+                  modName: item.name,
+                  notes: '',
+                  url: '',
+                  externalRequirement: false,
+                ),
+                localScan: _localScan,
+                installedDownloadModIds: installedIds,
+              ).state;
+
+              return Material(
+                color: theme.colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(10),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ModDetailPage(
+                          modId: item.modId,
+                          initialMod: item,
+                          settingsService: widget.settingsService,
+                          apiService: widget.apiService,
+                          compatService: widget.compatService,
+                          translationService: widget.translationService,
+                          installerService: widget.installerService,
+                          downloadManager: widget.downloadManager,
+                        ),
+                      ),
+                    );
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        // 左侧略缩小图（16:10 比例，清爽不占屏）
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(7),
+                          child: SizedBox(
+                            width: 88,
+                            height: 56,
+                            child: item.pictureUrl.isNotEmpty
+                                ? CachedNetworkImage(
+                                    imageUrl: item.pictureUrl,
+                                    fit: BoxFit.cover,
+                                    placeholder: (_, _) => Container(
+                                      color: theme
+                                          .colorScheme.surfaceContainerHighest,
+                                      child: const Icon(
+                                        Icons.image_outlined,
+                                        size: 18,
+                                      ),
+                                    ),
+                                    errorWidget: (_, _, _) => Container(
+                                      color: theme
+                                          .colorScheme.surfaceContainerHighest,
+                                      child: const Icon(
+                                        Icons.broken_image_outlined,
+                                        size: 18,
+                                      ),
+                                    ),
+                                  )
+                                : Container(
+                                    color: theme
+                                        .colorScheme.surfaceContainerHighest,
+                                    child: const Icon(
+                                      Icons.extension_outlined,
+                                      size: 20,
+                                    ),
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        // 右侧精简标题 + 核心信息（点进去再看更多）
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      displayTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  if (selfState.isInstalled) ...[
+                                    const SizedBox(width: 5),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF1B8A5A)
+                                            .withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: const Text(
+                                        '已装',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFF1B8A5A),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Wrap(
+                                spacing: 4,
+                                runSpacing: 3,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  CompatBadge(compat: compat, compact: true),
+                                  PlatformSupportBadge(
+                                    compat: compat,
+                                    compact: true,
+                                  ),
+                                  if (item.categoryName.isNotEmpty)
+                                    Text(
+                                      ModCategoryGroup.translateRawCategory(
+                                        item.categoryName,
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        color: theme.colorScheme.outline,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                '${item.author}  ·  👍 ${StardewTheme.formatCount(item.endorsements)}  ·  ⬇️ ${StardewTheme.formatCount(item.downloads)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 18,
+                          color: theme.colorScheme.outline,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
     );
   }
 
@@ -1772,7 +2131,12 @@ class _ModDetailPageState extends State<ModDetailPage> {
     final theme = Theme.of(context);
     return InkWell(
       borderRadius: BorderRadius.circular(8),
-      onTap: () => setState(() => _selectedDetailTab = index),
+      onTap: () {
+        setState(() => _selectedDetailTab = index);
+        if (index == 3 && !_similarLoaded && !_similarLoading) {
+          _loadSimilarMods();
+        }
+      },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 140),
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
