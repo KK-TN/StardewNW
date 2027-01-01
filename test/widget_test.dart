@@ -1185,5 +1185,39 @@ Fixed a crash in 1.6.
       );
       expect(SystemProxyService.parseWindowsProxyServer(''), isNull);
     });
+
+    test('Windows 原地升级脚本能安全转义含单引号/中文/空格的路径并通过 PowerShell 语法校验', () {
+      final script = AppUpdateService.buildWindowsUpdaterScript(
+        zipPath: r"C:\Users\zo'o\Downloads\StardewNW_Updates\StardewNW-Windows-x64.zip",
+        appDir: r"C:\Users\zo'o\Desktop\星露谷 NW",
+        exePath: r"C:\Users\zo'o\Desktop\星露谷 NW\stardew_nw.exe",
+        currentPid: 12345,
+      );
+      // 确认所有单引号均已双写转义，不再出现裸露的 zo'o
+      expect(script.contains(r"zo'o"), isFalse);
+      expect(script.contains(r"zo''o"), isTrue);
+      expect(script.contains(r'Wait-Process -Id $oldPid'), isTrue);
+
+      if (Platform.isWindows) {
+        final tmp = File(
+          p.join(Directory.systemTemp.path, 'stardewnw_syntax_check.ps1'),
+        );
+        tmp.writeAsStringSync('\uFEFF$script');
+        try {
+          final res = Process.runSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-Command',
+              r"$e = $null; [System.Management.Automation.Language.Parser]::ParseFile($env:STNW_PS_CHECK_FILE, [ref]$null, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_.Message }; exit 1 }",
+            ],
+            environment: {'STNW_PS_CHECK_FILE': tmp.path},
+          );
+          expect(res.exitCode, 0, reason: res.stderr.toString());
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync();
+        }
+      }
+    });
   });
 }

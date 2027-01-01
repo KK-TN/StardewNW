@@ -288,6 +288,54 @@ class AppUpdateService extends ChangeNotifier {
     return File(savePath);
   }
 
+  /// 构造安全稳健的 Windows 原地覆盖更新 PowerShell 脚本：
+  /// 1. 全部路径集中单引号双写转义，彻底兼容含英文单引号（如 zo'o）、中文、空格的路径；
+  /// 2. 精确等待旧进程 PID 退出释放 DLL 文件锁，解压失败自动重试 3 次；
+  /// 3. 覆盖完毕后自动重启新版，异常则打开资源管理器选中已下载的 ZIP。
+  @visibleForTesting
+  static String buildWindowsUpdaterScript({
+    required String zipPath,
+    required String appDir,
+    required String exePath,
+    required int currentPid,
+  }) {
+    String psQuote(String raw) => "'${raw.replaceAll("'", "''")}'";
+    final qZip = psQuote(zipPath);
+    final qDir = psQuote(appDir);
+    final qExe = psQuote(exePath);
+
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$zip = $qZip
+\$dir = $qDir
+\$exe = $qExe
+\$oldPid = $currentPid
+
+try {
+  Wait-Process -Id \$oldPid -Timeout 15 -ErrorAction SilentlyContinue
+} catch {}
+Start-Sleep -Milliseconds 600
+
+\$ok = \$false
+for (\$attempt = 1; \$attempt -le 3; \$attempt++) {
+  try {
+    Expand-Archive -LiteralPath \$zip -DestinationPath \$dir -Force
+    \$ok = \$true
+    break
+  } catch {
+    Start-Sleep -Seconds 1
+  }
+}
+
+if (\$ok) {
+  Start-Process -FilePath \$exe
+} else {
+  Start-Process explorer.exe -ArgumentList @('/select,', \$zip)
+}
+Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+''';
+  }
+
   /// Windows 端自动原地覆盖升级：
   /// 若当前程序目录可写，则在临时目录生成静默升级脚本，退出当前旧进程后自动解压覆盖并重启新版；
   /// 若在只读受保护目录，则优雅回退打开资源管理器选中新版 ZIP。
@@ -306,21 +354,13 @@ class AppUpdateService extends ChangeNotifier {
 
       final tempDir = await getTemporaryDirectory();
       final scriptFile = File(p.join(tempDir.path, 'stardewnw_updater.ps1'));
-      final safeZip = zipPath.replaceAll("'", "''");
-      final safeDir = appDir.replaceAll("'", "''");
-      final safeExe = exePath.replaceAll("'", "''");
-
-      final psScript = '''
-Start-Sleep -Seconds 2
-try {
-  Expand-Archive -LiteralPath '$safeZip' -DestinationPath '$safeDir' -Force
-  Start-Process -FilePath '$safeExe'
-} catch {
-  Start-Process explorer.exe -ArgumentList '/select,"$zipPath"'
-}
-Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-''';
-      // 写入带 UTF-8 BOM 的脚本，确保 Windows PowerShell 5.1 对含中文程序路径同样 100% 不乱码
+      final psScript = buildWindowsUpdaterScript(
+        zipPath: zipPath,
+        appDir: appDir,
+        exePath: exePath,
+        currentPid: pid,
+      );
+      // 写入带 UTF-8 BOM 的脚本，确保 Windows PowerShell 5.1 对含中文与单引号路径 100% 正常解析
       await scriptFile.writeAsString('\uFEFF$psScript');
 
       await Process.start(
