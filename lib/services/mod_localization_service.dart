@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../models/mod_models.dart';
+import 'local_mod_patcher_service.dart';
 
 /// N 网在线 MOD 的中文支持状态判定
 enum RemoteChineseSupport {
@@ -69,10 +71,12 @@ class LocalModI18nProbe {
   const LocalModI18nProbe({
     this.hasI18nFolder = false,
     this.hasChineseI18n = false,
+    this.defaultI18nHasChinese = false,
     this.hasGeneratedZhI18n = false,
     this.i18nDefaultRelPath = '',
     this.manifestRelPath = '',
     this.hasManifestBackup = false,
+    this.dependencyUniqueIds = const [],
     this.i18nLanguages = const [],
     this.hasContentJson = false,
     this.contentHasChinese = false,
@@ -82,6 +86,9 @@ class LocalModI18nProbe {
 
   final bool hasI18nFolder;
   final bool hasChineseI18n;
+
+  /// `i18n/default.json` 或 `en.json` 内容本身是否已被社区覆盖补丁替换为中文
+  final bool defaultI18nHasChinese;
 
   /// 是否检测到由星露谷NW自动生成的机翻 i18n/zh.json 标记
   final bool hasGeneratedZhI18n;
@@ -94,6 +101,9 @@ class LocalModI18nProbe {
 
   /// 是否存在 manifest.json.stardewnw_orig 原版备份（代表列表名已被汉化，支持一键还原）
   final bool hasManifestBackup;
+
+  /// 从 manifest.json 的 Dependencies 与 ContentPackFor 提取的依赖 UniqueID 列表（精准绑定独立汉化包）
+  final List<String> dependencyUniqueIds;
   final List<String> i18nLanguages;
   final bool hasContentJson;
   final bool contentHasChinese;
@@ -102,13 +112,16 @@ class LocalModI18nProbe {
 
   factory LocalModI18nProbe.fromMap(Map<String, dynamic> m) {
     final langsRaw = m['i18nLanguages'] as List<dynamic>? ?? const [];
+    final depsRaw = m['dependencyUniqueIds'] as List<dynamic>? ?? const [];
     return LocalModI18nProbe(
       hasI18nFolder: m['hasI18nFolder'] == true,
       hasChineseI18n: m['hasChineseI18n'] == true,
+      defaultI18nHasChinese: m['defaultI18nHasChinese'] == true,
       hasGeneratedZhI18n: m['hasGeneratedZhI18n'] == true,
       i18nDefaultRelPath: (m['i18nDefaultRelPath'] ?? '').toString(),
       manifestRelPath: (m['manifestRelPath'] ?? '').toString(),
       hasManifestBackup: m['hasManifestBackup'] == true,
+      dependencyUniqueIds: depsRaw.map((e) => e.toString()).toList(),
       i18nLanguages: langsRaw.map((e) => e.toString()).toList(),
       hasContentJson: m['hasContentJson'] == true,
       contentHasChinese: m['contentHasChinese'] == true,
@@ -343,21 +356,47 @@ class ModLocalizationService {
   static Future<LocalModI18nProbe> probeLocalDirectory(Directory modDir) async {
     bool hasI18n = false;
     bool hasZhI18n = false;
+    bool defaultI18nHasZh = false;
     bool hasGeneratedZhI18n = false;
     String i18nDefaultRelPath = '';
     String manifestRelPath = '';
     bool hasManifestBackup = false;
+    final depUids = <String>[];
     final i18nLangs = <String>{};
     bool hasContentJson = false;
     bool contentHasZh = false;
     bool contentHasTextKeys = false;
     bool hasDll = false;
+    int extraJsonChecked = 0;
 
     String relOf(String fullPath) =>
         p.relative(fullPath, from: modDir.path).replaceAll('\\', '/');
 
+    Future<bool> sampleContainsChinese(
+      File file, {
+      int maxBytes = 32768,
+      int minChars = 4,
+    }) async {
+      try {
+        final raf = await file.open();
+        try {
+          final bytes = await raf.read(maxBytes);
+          final sample = utf8.decode(bytes, allowMalformed: true);
+          final cnCount =
+              RegExp(r'[\u4e00-\u9fa5]').allMatches(sample).take(minChars).length;
+          return cnCount >= minChars ||
+              RegExp(r'"Language"\s*:\s*"zh"', caseSensitive: false)
+                  .hasMatch(sample);
+        } finally {
+          await raf.close();
+        }
+      } catch (_) {
+        return false;
+      }
+    }
+
     Future<void> walk(Directory dir, int depth) async {
-      if (depth > 3) return;
+      if (depth > 4) return;
       try {
         await for (final entity in dir.list(followLinks: false)) {
           final name = p.basename(entity.path);
@@ -377,15 +416,23 @@ class ModLocalizationService {
                     if (isChineseI18nCode(code)) {
                       hasZhI18n = true;
                     }
-                    if (code == 'default' && i18nDefaultRelPath.isEmpty) {
-                      i18nDefaultRelPath = relOf(f.path);
-                    } else if (code == 'en' && i18nDefaultRelPath.isEmpty) {
-                      i18nDefaultRelPath = relOf(f.path);
+                    if (code == 'default' || code == 'en') {
+                      if (code == 'default' || i18nDefaultRelPath.isEmpty) {
+                        i18nDefaultRelPath = relOf(f.path);
+                      }
+                      if (!defaultI18nHasZh &&
+                          await sampleContainsChinese(
+                            f,
+                            maxBytes: 32768,
+                            minChars: 4,
+                          )) {
+                        defaultI18nHasZh = true;
+                      }
                     }
                   }
                 }
               }
-            } else if (depth < 2 && !lower.startsWith('.')) {
+            } else if (depth < 3 && !lower.startsWith('.')) {
               await walk(entity, depth + 1);
             }
           } else if (entity is File) {
@@ -396,6 +443,29 @@ class ModLocalizationService {
               if (await File('${entity.path}.stardewnw_orig').exists()) {
                 hasManifestBackup = true;
               }
+              try {
+                final mObj = LocalModPatcherService.parseJsoncObject(
+                  await entity.readAsString(),
+                );
+                if (mObj != null) {
+                  final seen = <String>{};
+                  void addUid(dynamic raw) {
+                    final u = (raw ?? '').toString().trim();
+                    if (u.isNotEmpty && seen.add(u.toLowerCase())) {
+                      depUids.add(u);
+                    }
+                  }
+
+                  final cpf = mObj['ContentPackFor'];
+                  if (cpf is Map) addUid(cpf['UniqueID']);
+                  final deps = mObj['Dependencies'];
+                  if (deps is List) {
+                    for (final d in deps) {
+                      if (d is Map) addUid(d['UniqueID']);
+                    }
+                  }
+                }
+              } catch (_) {}
             } else if (lower.endsWith('.dll')) {
               hasDll = true;
             } else if (lower == 'content.json' && !hasContentJson) {
@@ -403,6 +473,19 @@ class ModLocalizationService {
               final analysis = await _inspectContentJsonSample(entity);
               contentHasZh = analysis.hasChinese;
               contentHasTextKeys = analysis.hasTextKeys;
+            } else if (lower.endsWith('.json') &&
+                lower != 'manifest.json' &&
+                lower != 'config.json' &&
+                !contentHasZh &&
+                extraJsonChecked < 8) {
+              extraJsonChecked++;
+              if (await sampleContainsChinese(
+                entity,
+                maxBytes: 12288,
+                minChars: 6,
+              )) {
+                contentHasZh = true;
+              }
             }
           }
         }
@@ -413,10 +496,12 @@ class ModLocalizationService {
     return LocalModI18nProbe(
       hasI18nFolder: hasI18n,
       hasChineseI18n: hasZhI18n,
+      defaultI18nHasChinese: defaultI18nHasZh,
       hasGeneratedZhI18n: hasGeneratedZhI18n,
       i18nDefaultRelPath: i18nDefaultRelPath,
       manifestRelPath: manifestRelPath,
       hasManifestBackup: hasManifestBackup,
+      dependencyUniqueIds: depUids,
       i18nLanguages: i18nLangs.toList(),
       hasContentJson: hasContentJson,
       contentHasChinese: contentHasZh,
@@ -430,8 +515,8 @@ class ModLocalizationService {
     try {
       final raf = await file.open();
       try {
-        final bytes = await raf.read(32768);
-        final sample = String.fromCharCodes(bytes);
+        final bytes = await raf.read(65536);
+        final sample = utf8.decode(bytes, allowMalformed: true);
         return analyzeContentJsonText(sample);
       } finally {
         await raf.close();
@@ -461,7 +546,7 @@ class ModLocalizationService {
     return (hasChinese: hasChinese, hasTextKeys: hasTextKeys);
   }
 
-  /// 3. 对整份本地已安装 MOD 列表做全量汉化体检（包含跨模组识别「已装独立配套汉化包」）
+  /// 3. 对整份本地已安装 MOD 列表做全量汉化体检（包含覆盖式中文检测 + UniqueID 依赖链路识别独立汉化包）
   static Map<String, LocalModAuditResult> auditInstalledMods(
     List<
         ({
@@ -471,13 +556,15 @@ class ModLocalizationService {
           int nexusId,
           bool enabled,
           LocalModI18nProbe probe,
+          String uniqueId,
         })> mods,
   ) {
-    // 第一轮：找出全部启用态的「独立中文汉化包」，建立其对应的目标核心关键词索引
+    // 第一轮：找出全部启用态的「独立中文汉化包」，建立其依赖的 UniqueID 与目标核心关键词索引
     final translationPacks = <({
       String name,
       String cleanTarget,
       Set<String> tokens,
+      Set<String> depUniqueIdsLower,
     })>[];
 
     bool isSelfPack(String name, String folder) {
@@ -487,12 +574,22 @@ class ModLocalizationService {
 
     for (final m in mods) {
       if (!m.enabled) continue;
-      if (isSelfPack(m.name, m.folderName)) {
+      final packByName = isSelfPack(m.name, m.folderName);
+      final packByZhContentAndDep = !packByName &&
+          (m.probe.hasChineseI18n ||
+              m.probe.defaultI18nHasChinese ||
+              m.probe.contentHasChinese) &&
+          m.probe.dependencyUniqueIds.isNotEmpty;
+      if (packByName || packByZhContentAndDep) {
         final target = _stripTranslationPackLabel('${m.name} ${m.folderName}');
         translationPacks.add((
           name: m.name,
           cleanTarget: target,
           tokens: _extractMeaningfulTokens(target),
+          depUniqueIdsLower: m.probe.dependencyUniqueIds
+              .map((u) => u.trim().toLowerCase())
+              .where((u) => u.isNotEmpty && u != 'pathoschild.contentpatcher')
+              .toSet(),
         ));
       }
     }
@@ -512,7 +609,7 @@ class ModLocalizationService {
         continue;
       }
 
-      // 情况 2：目录内实锤检测到 i18n/zh*.json 中文语言文件（区分星露谷NW自动机翻 vs 官方自带）
+      // 情况 2：目录内实锤检测到 i18n/zh*.json 或 i18n/default.json 已被覆盖汉化为中文
       if (m.probe.hasChineseI18n) {
         if (m.probe.hasGeneratedZhI18n) {
           results[m.key] = LocalModAuditResult(
@@ -524,7 +621,7 @@ class ModLocalizationService {
           results[m.key] = LocalModAuditResult(
             status: LocalChineseStatus.builtInChinese,
             detailHint: langsZh.isNotEmpty
-                ? '内置中文（本地共 ${langsZh.length} 种语言：${langsZh.take(4).join('、')}${langsZh.length > 4 ? '等' : ''}）'
+                ? '已含中文 i18n/zh.json（共 ${langsZh.length} 种语言：${langsZh.take(4).join('、')}${langsZh.length > 4 ? '等' : ''}）'
                 : '已检测到本地 i18n/zh.json 中文语言包',
             detectedLanguagesZh: langsZh,
           );
@@ -532,10 +629,20 @@ class ModLocalizationService {
         continue;
       }
 
-      // 情况 3：跨模组交叉匹配 —— 玩家是否已经单独安装了配套独立汉化包（如 SVE - Chinese）
+      if (m.probe.defaultI18nHasChinese) {
+        results[m.key] = LocalModAuditResult(
+          status: LocalChineseStatus.builtInChinese,
+          detailHint: '已检测到 i18n/default.json 已覆盖为中文（汉化已生效）',
+          detectedLanguagesZh: [...langsZh, if (!langsZh.contains('中文')) '中文'],
+        );
+        continue;
+      }
+
+      // 情况 3：跨模组交叉匹配 —— 玩家是否已经单独安装了配套独立汉化包（优先 UniqueID 依赖精准匹配）
       final matchedPack = _findMatchingInstalledTranslationPack(
         modName: m.name,
         folderName: m.folderName,
+        modUniqueId: m.uniqueId,
         packs: translationPacks,
       );
       if (matchedPack != null) {
@@ -548,11 +655,11 @@ class ModLocalizationService {
         continue;
       }
 
-      // 情况 4：content.json 内直接写了中文或 Language: zh
+      // 情况 4：content.json 或子数据 JSON 内已直接包含中文文本
       if (m.probe.contentHasChinese) {
         results[m.key] = LocalModAuditResult(
           status: LocalChineseStatus.builtInChinese,
-          detailHint: '内容包配置文件已内嵌中文文本',
+          detailHint: '已检测到内容包/数据文件内嵌中文文本（汉化已生效）',
           detectedLanguagesZh: [...langsZh, if (!langsZh.contains('中文')) '中文'],
         );
         continue;
@@ -643,10 +750,27 @@ class ModLocalizationService {
   static String? _findMatchingInstalledTranslationPack({
     required String modName,
     required String folderName,
-    required List<({String name, String cleanTarget, Set<String> tokens})>
-        packs,
+    required String modUniqueId,
+    required List<
+        ({
+          String name,
+          String cleanTarget,
+          Set<String> tokens,
+          Set<String> depUniqueIdsLower,
+        })> packs,
   }) {
     if (packs.isEmpty) return null;
+    final uidLower = modUniqueId.trim().toLowerCase();
+
+    // 1. 最高置信度：独立汉化包在 manifest.json 的 Dependencies/ContentPackFor 中显式声明依赖当前 MOD 的 UniqueID
+    if (uidLower.isNotEmpty) {
+      for (final pack in packs) {
+        if (pack.depUniqueIdsLower.contains(uidLower)) {
+          return pack.name;
+        }
+      }
+    }
+
     final cleanMod = _stripTranslationPackLabel(modName);
     final modTokens = _extractMeaningfulTokens('$modName $folderName');
     if (modTokens.isEmpty) return null;

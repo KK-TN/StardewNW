@@ -876,6 +876,7 @@ Fixed a crash in 1.6.
           folderName: 'LookupAnything',
           nexusId: 541,
           enabled: true,
+          uniqueId: 'Pathoschild.LookupAnything',
           probe: LocalModI18nProbe(
             hasI18nFolder: true,
             hasChineseI18n: true,
@@ -889,6 +890,7 @@ Fixed a crash in 1.6.
           folderName: '[CP] Stardew Valley Expanded',
           nexusId: 3753,
           enabled: true,
+          uniqueId: 'FlashShifter.StardewValleyExpandedCP',
           probe: LocalModI18nProbe(
             hasI18nFolder: true,
             hasChineseI18n: false,
@@ -903,6 +905,7 @@ Fixed a crash in 1.6.
           folderName: '[CP] Stardew Valley Expanded - Chinese',
           nexusId: 10342,
           enabled: true,
+          uniqueId: 'Community.SVE.ZH',
           probe: LocalModI18nProbe(
             hasContentJson: true,
             contentHasChinese: true,
@@ -914,6 +917,7 @@ Fixed a crash in 1.6.
           folderName: '[CP] Ridgeside Village',
           nexusId: 7286,
           enabled: true,
+          uniqueId: 'Rafseazz.RSVCP',
           probe: LocalModI18nProbe(
             hasI18nFolder: true,
             hasChineseI18n: false,
@@ -928,6 +932,7 @@ Fixed a crash in 1.6.
           folderName: '[CP] Anime Style Skimpy Portraits',
           nexusId: 35000,
           enabled: true,
+          uniqueId: 'Author.AnimePortraits',
           probe: LocalModI18nProbe(
             hasContentJson: true,
             contentHasChinese: false,
@@ -1056,6 +1061,108 @@ Fixed a crash in 1.6.
       expect(restored, contains('\$h'));
       expect(restored, contains('^'));
       expect(restored, contains('https://smapi.io'));
+    });
+
+    test('覆盖式 default.json 中文识别、纯中文名汉化包 UniqueID 匹配与 zh.json 自动注入回归测试', () async {
+      // 1. 真实磁盘测试：原 MOD 的 i18n/default.json 被社区汉化覆盖为中文 UTF-8 后立刻判为已汉化
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_cov_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'BetterRanching'));
+        final i18nDir = Directory(p.join(modDir.path, 'i18n'));
+        await i18nDir.create(recursive: true);
+        await File(p.join(modDir.path, 'manifest.json')).writeAsString('''
+{
+  "Name": "Better Ranching",
+  "UniqueID": "Urbanyeti.BetterRanching",
+  "Version": "1.9.0"
+}
+''');
+        await File(p.join(i18nDir.path, 'default.json')).writeAsString('''
+{
+  "config.enabled": "启用更好的牧场提示",
+  "config.hearts": "显示动物好感度图标"
+}
+''');
+        final probe = await ModLocalizationService.probeLocalDirectory(modDir);
+        expect(probe.defaultI18nHasChinese, isTrue);
+
+        final audit = ModLocalizationService.auditInstalledMods([
+          (
+            key: 'BetterRanching',
+            name: 'Better Ranching',
+            folderName: 'BetterRanching',
+            nexusId: 859,
+            enabled: true,
+            uniqueId: 'Urbanyeti.BetterRanching',
+            probe: probe,
+          ),
+        ]);
+        expect(
+          audit['BetterRanching']?.status,
+          LocalChineseStatus.builtInChinese,
+        );
+        expect(
+          audit['BetterRanching']?.detailHint,
+          contains('已覆盖为中文'),
+        );
+
+        // 2. 纯中文名独立汉化包，哪怕毫无英文重合，靠 manifest.json Dependencies.UniqueID 也能精准匹配本体
+        final depAudit = ModLocalizationService.auditInstalledMods(const [
+          (
+            key: 'TargetMod',
+            name: 'East Scarp',
+            folderName: '[CP] East Scarp',
+            nexusId: 5787,
+            enabled: true,
+            uniqueId: 'LemurKat.EastScarpe.CP',
+            probe: LocalModI18nProbe(
+              hasI18nFolder: true,
+              hasChineseI18n: false,
+              i18nLanguages: ['default'],
+            ),
+          ),
+          (
+            key: 'CnPack',
+            name: '东悬崖超绝精翻中文包',
+            folderName: '东悬崖汉化',
+            nexusId: 0,
+            enabled: true,
+            uniqueId: 'Player.CnPack',
+            probe: LocalModI18nProbe(
+              hasContentJson: true,
+              contentHasChinese: true,
+              dependencyUniqueIds: ['LemurKat.EastScarpe.CP'],
+            ),
+          ),
+        ]);
+        expect(
+          depAudit['TargetMod']?.status,
+          LocalChineseStatus.installedTranslationPack,
+        );
+
+        // 3. 纯 i18n/zh.json 补丁包（原 MOD 只有 default.json 还没有 zh.json）能自动推导写入 i18n/zh.json
+        final zhPatch = AssetPatchService.inspectArchiveEntries(const [
+          (path: 'i18n/zh.json', size: 512),
+        ]);
+        expect(zhPatch.isAssetPatch, isTrue);
+        final ranked = AssetPatchService.rankCandidates(
+          rawModMatches: [
+            {
+              'folderName': 'BetterRanching',
+              'name': 'Better Ranching',
+              'nexusId': 859,
+              'enabled': true,
+              'matchedPaths': ['i18n/default.json'],
+            },
+          ],
+          patchEntries: zhPatch.patchEntries,
+          patchModName: 'Better Ranching Chinese Translation',
+        );
+        expect(ranked.length, 1);
+        expect(ranked.first.mappings.first.targetRelPath, 'i18n/zh.json');
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
     });
   });
 }

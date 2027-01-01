@@ -1585,6 +1585,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
                 nexusId: m.nexusId,
                 enabled: m.enabled,
                 probe: m.probe,
+                uniqueId: m.uniqueId,
               ),
             )
             .toList(),

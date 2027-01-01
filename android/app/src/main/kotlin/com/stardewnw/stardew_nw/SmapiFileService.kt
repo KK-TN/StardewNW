@@ -54,6 +54,7 @@ class SmapiFileService : ISmapiFileService.Stub {
             obj.put("description", manifest?.optString("Description") ?: "")
             obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
             obj.put("nexusId", extractNexusId(manifest))
+            obj.put("dependencyUniqueIds", extractDependencyUniqueIds(manifest))
             obj.put("enabled", enabled)
             // 同步采集本地 i18n 与 content.json 汉化特征，支撑「缺汉化」一键体检
             attachLocalizationProbe(child, obj)
@@ -636,6 +637,30 @@ class SmapiFileService : ISmapiFileService.Stub {
         return 0
     }
 
+    private fun extractDependencyUniqueIds(manifest: JSONObject?): JSONArray {
+        val out = JSONArray()
+        if (manifest == null) return out
+        val seen = linkedSetOf<String>()
+        fun addUid(raw: String?) {
+            val u = raw?.trim() ?: return
+            if (u.isNotEmpty() && seen.add(u.lowercase())) {
+                out.put(u)
+            }
+        }
+        val cpf = manifest.optJSONObject("ContentPackFor")
+        if (cpf != null) {
+            addUid(cpf.optString("UniqueID"))
+        }
+        val deps = manifest.optJSONArray("Dependencies")
+        if (deps != null) {
+            for (i in 0 until deps.length()) {
+                val depObj = deps.optJSONObject(i) ?: continue
+                addUid(depObj.optString("UniqueID"))
+            }
+        }
+        return out
+    }
+
     private fun parseManifest(file: File): JSONObject? {
         return try {
             val raw = file.readText(Charsets.UTF_8)
@@ -657,6 +682,7 @@ class SmapiFileService : ISmapiFileService.Stub {
     private fun attachLocalizationProbe(modDir: File, outObj: JSONObject) {
         var hasI18n = false
         var hasZhI18n = false
+        var defaultI18nHasZh = false
         var hasGeneratedZhI18n = false
         var i18nDefaultRelPath = ""
         var manifestRelPath = ""
@@ -666,6 +692,7 @@ class SmapiFileService : ISmapiFileService.Stub {
         var contentHasZh = false
         var contentHasTextKeys = false
         var hasDll = false
+        var extraJsonChecked = 0
 
         val modRootPrefix = modDir.absolutePath.trimEnd(File.separatorChar) + File.separator
         val zhCodeSet = setOf("zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hans", "zh-hant")
@@ -680,8 +707,23 @@ class SmapiFileService : ISmapiFileService.Stub {
 
         fun relOf(f: File): String = f.absolutePath.removePrefix(modRootPrefix).replace("\\", "/")
 
+        fun sampleContainsChinese(file: File, maxBytes: Int, minChars: Int): Boolean {
+            return try {
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(maxBytes)
+                    val read = fis.read(buf)
+                    if (read <= 0) return false
+                    val sample = String(buf, 0, read, Charsets.UTF_8)
+                    val cnCount = cnCharRegex.findAll(sample).take(minChars).count()
+                    cnCount >= minChars || zhLangCondRegex.containsMatchIn(sample)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         fun walk(dir: File, depth: Int) {
-            if (depth > 3) return
+            if (depth > 4) return
             for (item in dir.listFiles() ?: emptyArray()) {
                 val lower = item.name.lowercase()
                 if (item.isDirectory) {
@@ -696,15 +738,19 @@ class SmapiFileService : ISmapiFileService.Stub {
                                     val code = f.nameWithoutExtension.lowercase()
                                     i18nLangs.add(code)
                                     if (zhCodeSet.contains(code)) hasZhI18n = true
-                                    if (code == "default" && i18nDefaultRelPath.isEmpty()) {
-                                        i18nDefaultRelPath = relOf(f)
-                                    } else if (code == "en" && i18nDefaultRelPath.isEmpty()) {
-                                        i18nDefaultRelPath = relOf(f)
+                                    if (code == "default" || code == "en") {
+                                        if (code == "default" || i18nDefaultRelPath.isEmpty()) {
+                                            i18nDefaultRelPath = relOf(f)
+                                        }
+                                        // 兼容直接覆盖 i18n/default.json 的社区汉化补丁：检查真实内容是否已变中文
+                                        if (!defaultI18nHasZh && sampleContainsChinese(f, 32768, 4)) {
+                                            defaultI18nHasZh = true
+                                        }
                                     }
                                 }
                             }
                         }
-                    } else if (depth < 2 && !lower.startsWith(".")) {
+                    } else if (depth < 3 && !lower.startsWith(".")) {
                         walk(item, depth + 1)
                     }
                 } else if (item.isFile) {
@@ -719,7 +765,7 @@ class SmapiFileService : ISmapiFileService.Stub {
                         hasContentJson = true
                         try {
                             FileInputStream(item).use { fis ->
-                                val buf = ByteArray(32768)
+                                val buf = ByteArray(65536)
                                 val read = fis.read(buf)
                                 if (read > 0) {
                                     val sample = String(buf, 0, read, Charsets.UTF_8)
@@ -730,6 +776,17 @@ class SmapiFileService : ISmapiFileService.Stub {
                             }
                         } catch (_: Exception) {
                         }
+                    } else if (lower.endsWith(".json") &&
+                        lower != "manifest.json" &&
+                        lower != "config.json" &&
+                        !contentHasZh &&
+                        extraJsonChecked < 8
+                    ) {
+                        // 兼容覆盖式汉化直接改了 assets/*.json 或 data/*.json 的场景
+                        extraJsonChecked++
+                        if (sampleContainsChinese(item, 12288, 6)) {
+                            contentHasZh = true
+                        }
                     }
                 }
             }
@@ -738,6 +795,7 @@ class SmapiFileService : ISmapiFileService.Stub {
         walk(modDir, 0)
         outObj.put("hasI18nFolder", hasI18n)
         outObj.put("hasChineseI18n", hasZhI18n)
+        outObj.put("defaultI18nHasChinese", defaultI18nHasZh)
         outObj.put("hasGeneratedZhI18n", hasGeneratedZhI18n)
         outObj.put("i18nDefaultRelPath", i18nDefaultRelPath)
         outObj.put("manifestRelPath", manifestRelPath)

@@ -67,7 +67,6 @@ class LocalModPatcherService {
   }
 
   /// 安全解析 JSONC 对象为 `Map<String, dynamic>`
-  @visibleForTesting
   static Map<String, dynamic>? parseJsoncObject(String raw) {
     if (raw.trim().isEmpty) return null;
     try {

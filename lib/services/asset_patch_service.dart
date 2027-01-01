@@ -472,19 +472,29 @@ class AssetPatchService {
 
     final uniqueLowerNames = inspection.patchEntries
         .map((e) => e.fileName.toLowerCase())
-        .toSet()
-        .toList();
+        .toSet();
+
+    // 特别增强：若纯补丁包包含 SMAPI 中文语言文件（如 i18n/zh.json），
+    // 原 MOD 缺汉化时目录里只有 default.json / en.json，还没有 zh.json！
+    // 因此同步检索包含 default.json / en.json 的本地已装 MOD 作为注入候选。
+    final hasZhJsonPatch = uniqueLowerNames.any(_isZhI18nFileName);
+    if (hasZhJsonPatch) {
+      uniqueLowerNames.add('default.json');
+      uniqueLowerNames.add('en.json');
+    }
+
+    final searchList = uniqueLowerNames.toList();
 
     List<Map<String, dynamic>> rawMods;
     if (Platform.isAndroid && useAndroidShizuku) {
       rawMods = await AndroidStorageService.shizukuFindPatchMatches(
         modsDir: modsDir,
-        fileNames: uniqueLowerNames,
+        fileNames: searchList,
       );
     } else {
       rawMods = await _scanLocalModsForPatchMatches(
         modsDir: modsDir,
-        targetLowerFileNames: uniqueLowerNames.toSet(),
+        targetLowerFileNames: uniqueLowerNames,
       );
     }
 
@@ -530,7 +540,41 @@ class AssetPatchService {
 
       for (final entry in patchEntries) {
         final lowerName = entry.fileName.toLowerCase();
-        final pathsInMod = byLowerFileName[lowerName];
+        var pathsInMod = byLowerFileName[lowerName];
+
+        // 若是新增型中文语言文件（如 zh.json）且目标 MOD 尚无 zh.json，
+        // 则自动基于目标 MOD 已有的 i18n/default.json（或 en.json）目录推导注入路径 i18n/zh.json！
+        if ((pathsInMod == null || pathsInMod.isEmpty) &&
+            _isZhI18nFileName(lowerName)) {
+          final anchorList =
+              byLowerFileName['default.json'] ?? byLowerFileName['en.json'];
+          if (anchorList != null && anchorList.isNotEmpty) {
+            final sortedAnchors = List<String>.from(anchorList)
+              ..sort((a, b) => a.split('/').length.compareTo(b.split('/').length));
+            final derivedTargets = sortedAnchors.map((anchor) {
+              final dir = p.posix.dirname(anchor);
+              return (dir == '.' || dir.isEmpty)
+                  ? entry.fileName
+                  : '$dir/${entry.fileName}';
+            }).toList();
+            // 优先匹配尚未有中文文件的缺汉化 MOD（加高权重便于用户一眼选中）
+            score += 75;
+            mappings.add(
+              PatchFileMapping(
+                zipEntryPath: entry.rawEntryPath,
+                fileName: entry.fileName,
+                targetRelPath: derivedTargets.first,
+                exactSubpathMatch: derivedTargets.first.toLowerCase() ==
+                    entry.normalizedRelPath.toLowerCase(),
+              ),
+            );
+            if (derivedTargets.length > 1) {
+              ambiguous[entry.rawEntryPath] = derivedTargets;
+            }
+            continue;
+          }
+        }
+
         if (pathsInMod == null || pathsInMod.isEmpty) continue;
 
         final entryRelLower = entry.normalizedRelPath.toLowerCase();
@@ -828,6 +872,16 @@ class AssetPatchService {
       if (m != null) return int.tryParse(m.group(1)!) ?? 0;
     }
     return 0;
+  }
+
+  static bool _isZhI18nFileName(String lowerBaseName) {
+    return lowerBaseName == 'zh.json' ||
+        lowerBaseName == 'zh-cn.json' ||
+        lowerBaseName == 'zh_cn.json' ||
+        lowerBaseName == 'zh-tw.json' ||
+        lowerBaseName == 'zh_tw.json' ||
+        lowerBaseName == 'zh-hk.json' ||
+        lowerBaseName == 'zh_hk.json';
   }
 
   static Set<String> _extractKeywords(String raw) {

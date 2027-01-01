@@ -76,6 +76,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
   Map<String, LocalModAuditResult> _auditResults = {};
   final Set<String> _resolvingJump = {};
   bool _scanning = false;
+  bool _pendingRefresh = false;
   String? _scanError;
   int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化
   ShizukuStatus _shizukuStatus = ShizukuStatus.unsupported;
@@ -109,8 +110,23 @@ class _LocalModsPageState extends State<LocalModsPage> {
     return AndroidStorageService.smapiDefaultModsDir;
   }
 
-  /// 检测环境权限/Shizuku 状态并自动扫描已安装模组
+  /// 检测环境权限/Shizuku 状态并自动扫描已安装模组（支持并发重入自动补扫，绝不吞掉刚安装完的最新状态）
   Future<void> _refreshAll() async {
+    if (_scanning) {
+      _pendingRefresh = true;
+      return;
+    }
+    try {
+      await _performRefreshAll();
+    } finally {
+      if (_pendingRefresh && mounted) {
+        _pendingRefresh = false;
+        _refreshAll();
+      }
+    }
+  }
+
+  Future<void> _performRefreshAll() async {
     if (Platform.isAndroid) {
       final st = await AndroidStorageService.getShizukuStatus();
       if (mounted) setState(() => _shizukuStatus = st);
@@ -248,6 +264,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
               nexusId: m.nexusId,
               enabled: m.enabled,
               probe: m.probe,
+              uniqueId: m.uniqueId,
             ),
           )
           .toList(),
@@ -1858,7 +1875,10 @@ class _LocalModsPageState extends State<LocalModsPage> {
                   (isMissingZh ||
                       isMachineZh ||
                       audit.status ==
-                          LocalChineseStatus.installedTranslationPack)) ...[
+                          LocalChineseStatus.installedTranslationPack ||
+                      (audit.status == LocalChineseStatus.builtInChinese &&
+                          (mod.probe.defaultI18nHasChinese ||
+                              mod.probe.contentHasChinese)))) ...[
                 const SizedBox(height: 3),
                 Text(
                   audit.detailHint,
