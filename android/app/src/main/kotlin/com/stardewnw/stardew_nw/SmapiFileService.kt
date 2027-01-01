@@ -55,6 +55,8 @@ class SmapiFileService : ISmapiFileService.Stub {
             obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
             obj.put("nexusId", extractNexusId(manifest))
             obj.put("enabled", enabled)
+            // 同步采集本地 i18n 与 content.json 汉化特征，支撑「缺汉化」一键体检
+            attachLocalizationProbe(child, obj)
             arr.put(obj)
         }
         return arr.toString()
@@ -529,5 +531,82 @@ class SmapiFileService : ISmapiFileService.Stub {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 轻量探测单个本地 MOD 目录的语言文件与中文汉化特征：
+     * 1. 检查 i18n/ 目录及 zh*.json；
+     * 2. 检查是否含 .dll 代码插件；
+     * 3. 若含 content.json，读取前 32KB 判断是否内嵌中文或包含英文对话/任务/物品文本键。
+     */
+    private fun attachLocalizationProbe(modDir: File, outObj: JSONObject) {
+        var hasI18n = false
+        var hasZhI18n = false
+        val i18nLangs = linkedSetOf<String>()
+        var hasContentJson = false
+        var contentHasZh = false
+        var contentHasTextKeys = false
+        var hasDll = false
+
+        val zhCodeSet = setOf("zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hans", "zh-hant")
+        val textKeyRegex = Regex(
+            "(Characters/Dialogue|Data/Events|Strings/|Data/mail|Data/Quests|" +
+                "Data/ObjectInformation|Data/Objects|Data/Festivals|Data/EngagementDialogue|" +
+                "\"DisplayName\"|\"Description\")",
+            RegexOption.IGNORE_CASE
+        )
+        val cnCharRegex = Regex("[\\u4e00-\\u9fa5]")
+        val zhLangCondRegex = Regex("\"Language\"\\s*:\\s*\"zh\"", RegexOption.IGNORE_CASE)
+
+        fun walk(dir: File, depth: Int) {
+            if (depth > 3) return
+            for (item in dir.listFiles() ?: emptyArray()) {
+                val lower = item.name.lowercase()
+                if (item.isDirectory) {
+                    if (lower == "i18n") {
+                        hasI18n = true
+                        for (f in item.listFiles() ?: emptyArray()) {
+                            if (f.isFile && f.name.lowercase().endsWith(".json")) {
+                                val code = f.nameWithoutExtension.lowercase()
+                                i18nLangs.add(code)
+                                if (zhCodeSet.contains(code)) hasZhI18n = true
+                            }
+                        }
+                    } else if (depth < 2 && !lower.startsWith(".")) {
+                        walk(item, depth + 1)
+                    }
+                } else if (item.isFile) {
+                    if (lower.endsWith(".dll")) {
+                        hasDll = true
+                    } else if (lower == "content.json" && !hasContentJson) {
+                        hasContentJson = true
+                        try {
+                            FileInputStream(item).use { fis ->
+                                val buf = ByteArray(32768)
+                                val read = fis.read(buf)
+                                if (read > 0) {
+                                    val sample = String(buf, 0, read, Charsets.UTF_8)
+                                    val cnCount = cnCharRegex.findAll(sample).take(6).count()
+                                    contentHasZh = cnCount >= 6 || zhLangCondRegex.containsMatchIn(sample)
+                                    contentHasTextKeys = textKeyRegex.containsMatchIn(sample)
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+
+        walk(modDir, 0)
+        outObj.put("hasI18nFolder", hasI18n)
+        outObj.put("hasChineseI18n", hasZhI18n)
+        val langArr = JSONArray()
+        for (l in i18nLangs) langArr.put(l)
+        outObj.put("i18nLanguages", langArr)
+        outObj.put("hasContentJson", hasContentJson)
+        outObj.put("contentHasChinese", contentHasZh)
+        outObj.put("contentHasTextKeys", contentHasTextKeys)
+        outObj.put("hasDll", hasDll)
     }
 }

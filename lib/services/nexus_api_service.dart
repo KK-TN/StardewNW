@@ -107,6 +107,9 @@ class NexusApiService {
             id
             name
           }
+          tags {
+            name
+          }
         }
       }
     }
@@ -255,6 +258,208 @@ class NexusApiService {
     return ranked.take(limit).toList();
   }
 
+  /// 精准提取用于搜索配套汉化包的 MOD 核心英文主名（去除 [CP]/[AT] 前缀、括号副标题与版本后缀）
+  static String extractCoreNameForTranslationSearch(String rawName) {
+    var s = rawName
+        .replaceAll(RegExp(r'^\[[^\]]+\]\s*'), '')
+        .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+        .replaceAll(RegExp(r'\[[^\]]*\]'), ' ')
+        .replaceAll(RegExp(r'\b1\.\d+(\.\d+)?\b'), ' ')
+        .replaceAll(RegExp(r'\bv\d+(\.\d+)*\b', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'[\-_:|/]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (s.isEmpty) return rawName.trim();
+    // 过长副标题取前面最具代表性的 4 个核心词，避免因标点/副标题微差漏召回
+    final words = s.split(' ').where((w) => w.isNotEmpty).toList();
+    if (words.length > 4) {
+      return words.take(4).join(' ');
+    }
+    return s;
+  }
+
+  /// 多路精准搜索指定 MOD 在 N 网的配套中文汉化包：
+  /// 1. GraphQL 精准组合检索（原 MOD 核心名 + Chinese/中文/汉化/CHS/CN/繁体），按赞赏排序；
+  /// 2. 融合 N 网反向依赖表（modsRequiringThisMod）里的衍生中文翻译 MOD；
+  /// 3. 过滤已删除/废弃条目并按名称贴合度 + 赞赏数综合排序。
+  Future<List<NexusMod>> fetchChineseTranslations({
+    required String modName,
+    int? sourceModId,
+    List<ModRequirement> requiringMods = const [],
+    int limit = 15,
+  }) async {
+    final coreName = extractCoreNameForTranslationSearch(modName);
+    final byId = <int, NexusMod>{};
+    final scores = <int, int>{};
+
+    final zhKeywords = [
+      'Chinese',
+      '中文',
+      '汉化',
+      '漢化',
+      '简体',
+      '繁體',
+      'CHS',
+      'CHT',
+      'CN',
+    ];
+
+    Future<List<NexusMod>> queryByCore(String term) async {
+      final safeCore = _escapeGraphql(term.trim());
+      if (safeCore.length < 3) return const [];
+      final zhOrFilters = zhKeywords
+          .map((kw) => '{ value: "${_escapeGraphql(kw)}", op: WILDCARD }')
+          .join(', ');
+      final adultFilter = !_currentSettings.showAdultContent
+          ? 'adultContent: { value: false, op: EQUALS },'
+          : '';
+      final q = '''
+      query FetchChineseTranslations {
+        mods(
+          filter: {
+            op: AND
+            gameId: { value: "$stardewGameId", op: EQUALS }
+            $adultFilter
+            name: { value: "$safeCore", op: WILDCARD }
+            filter: [{ op: OR, name: [$zhOrFilters] }]
+          }
+          sort: [{ endorsements: { direction: DESC } }]
+          count: 20
+        ) {
+          nodes {
+            modId
+            name
+            summary
+            author
+            version
+            pictureUrl
+            thumbnailUrl
+            endorsements
+            downloads
+            updatedAt
+            createdAt
+            adultContent
+            modCategory {
+              id
+              name
+            }
+            tags {
+              name
+            }
+          }
+        }
+      }
+      ''';
+      try {
+        final data = await _postGraphql(q);
+        final nodes = (data['mods']?['nodes'] as List<dynamic>?) ?? const [];
+        return nodes
+            .whereType<Map<String, dynamic>>()
+            .map(NexusMod.fromJson)
+            .toList();
+      } catch (_) {
+        return const [];
+      }
+    }
+
+    // 1. 构造搜索词：完整核心名；若超 2 个词再并一个精简 2 词兜底（防止原名太长漏召回）
+    final searchFutures = <Future<List<NexusMod>>>[queryByCore(coreName)];
+    final words = coreName.split(' ').where((w) => w.length >= 2).toList();
+    if (words.length >= 3) {
+      searchFutures.add(queryByCore(words.take(2).join(' ')));
+    }
+
+    final batches = await Future.wait(searchFutures);
+    final coreLower = coreName.toLowerCase();
+
+    void registerCandidate(NexusMod m, {int bonus = 0}) {
+      if (m.modId <= 0) return;
+      if (sourceModId != null && m.modId == sourceModId) return;
+      final lowerName = m.name.toLowerCase();
+      if (lowerName.contains('- deleted') ||
+          lowerName.contains('(deleted)') ||
+          lowerName.contains('obsolete') ||
+          lowerName.contains('abandoned')) {
+        return;
+      }
+      byId[m.modId] = m;
+
+      int score = bonus;
+      // 名称完整包含核心原名 + 明确汉化词：权重最高（如 "Stardew Valley Expanded - Chinese"）
+      if (lowerName.contains(coreLower)) score += 120;
+      if (RegExp(
+        r'(chinese|中文|汉化|漢化|简体|繁体|繁體|\bchs\b|\bcht\b|\bzh\b|\bcn\b)',
+        caseSensitive: false,
+      ).hasMatch(m.name)) {
+        score += 80;
+      }
+      // 名称简洁（不是某某附属子 MOD 的汉化）优先排最前
+      if (m.name.length <= coreName.length + 28) {
+        score += 55;
+      }
+      // 避免把「图片汉化」压在主文本汉化上面，但仍排在靠前位置
+      if (lowerName.contains('image translation') ||
+          lowerName.contains('图片汉化')) {
+        score -= 15;
+      }
+      if ((scores[m.modId] ?? -9999) < score) {
+        scores[m.modId] = score;
+      }
+    }
+
+    for (int i = 0; i < batches.length; i++) {
+      for (final m in batches[i]) {
+        registerCandidate(m, bonus: i == 0 ? 40 : 10);
+      }
+    }
+
+    // 2. 融合反向依赖表（modsRequiringThisMod）里的衍生中文翻译 MOD
+    final zhReqPattern = RegExp(
+      r'(chinese|中文|汉化|漢化|简体|繁体|繁體|\bchs\b|\bcht\b|\bzh[-_]?cn\b|\bcn\s+trans)',
+      caseSensitive: false,
+    );
+    for (final req in requiringMods) {
+      final rid = req.modId;
+      if (rid == null || rid <= 0 || byId.containsKey(rid)) continue;
+      if (sourceModId != null && rid == sourceModId) continue;
+      final hay = '${req.modName} ${req.notes}';
+      if (!zhReqPattern.hasMatch(hay)) continue;
+      final lower = req.modName.toLowerCase();
+      if (lower.contains('- deleted') ||
+          lower.contains('obsolete') ||
+          lower.contains('abandoned')) {
+        continue;
+      }
+      registerCandidate(
+        NexusMod(
+          modId: rid,
+          name: req.modName,
+          summary: req.notes.isNotEmpty ? req.notes : '来自 N 网官方反向依赖表（配套汉化）',
+          description: '',
+          author: '社区汉化作者',
+          version: '',
+          pictureUrl: '',
+          endorsements: 0,
+          downloads: 0,
+          categoryName: 'Translation',
+          updatedAt: null,
+          createdAt: null,
+          tags: const ['Chinese'],
+        ),
+        bonus: 50,
+      );
+    }
+
+    final ranked = byId.values.toList()
+      ..sort((a, b) {
+        final sa = scores[a.modId] ?? 0;
+        final sb = scores[b.modId] ?? 0;
+        if (sa != sb) return sb.compareTo(sa);
+        return b.endorsements.compareTo(a.endorsements);
+      });
+    return ranked.take(limit).toList();
+  }
+
   /// 按 MOD 编号精确获取完整详情（含完整描述、前置依赖列表）
   Future<NexusMod?> fetchModDetail(int modId) async {
     final query = '''
@@ -284,8 +489,21 @@ class NexusApiService {
             id
             name
           }
+          tags {
+            name
+          }
           modRequirements {
             nexusRequirements(count: 30) {
+              nodes {
+                id
+                modId
+                modName
+                notes
+                url
+                externalRequirement
+              }
+            }
+            modsRequiringThisMod(count: 100) {
               nodes {
                 id
                 modId

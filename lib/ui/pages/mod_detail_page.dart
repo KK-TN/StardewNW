@@ -10,6 +10,7 @@ import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
 import '../../services/mod_conflict_service.dart';
 import '../../services/mod_installer_service.dart';
+import '../../services/mod_localization_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
@@ -84,7 +85,14 @@ class _ModDetailPageState extends State<ModDetailPage> {
   bool _translatingFiles = false;
   bool _showOldFiles = false;
   final Set<int> _expandedFileDescIds = {};
-  int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖, 3: 类似推荐
+  int _selectedDetailTab = 0; // 0: 简报与详情, 1: 文件下载, 2: 前置依赖, 3: 汉化与语言, 4: 类似推荐
+
+  // 配套中文汉化包懒加载状态
+  List<NexusMod> _zhTranslations = [];
+  final Map<int, String> _zhTranslationTitles = {};
+  bool _zhTransLoading = false;
+  bool _zhTransLoaded = false;
+  String? _zhTransError;
 
   // 相似 MOD 推荐懒加载状态与中文标题缓存
   List<NexusMod> _similarMods = [];
@@ -174,6 +182,54 @@ class _ModDetailPageState extends State<ModDetailPage> {
     // 当下载管理刚完成下载或刚装入 SMAPI 时，自动静默同步刷新本地已装状态
     if (changed) {
       _refreshLocalInstalledScan(showFeedback: false);
+    }
+  }
+
+  Future<void> _loadChineseTranslations({bool force = false}) async {
+    final mod = _mod;
+    if (mod == null) return;
+    if (_zhTransLoading) return;
+    if (_zhTransLoaded && !force) return;
+
+    setState(() {
+      _zhTransLoading = true;
+      _zhTransError = null;
+    });
+    try {
+      final list = await widget.apiService.fetchChineseTranslations(
+        modName: mod.name,
+        sourceModId: mod.modId,
+        requiringMods: mod.requiringMods,
+        limit: 15,
+      );
+      if (!mounted) return;
+      setState(() {
+        _zhTranslations = list;
+        _zhTransLoaded = true;
+        _zhTransLoading = false;
+      });
+
+      if (widget.settingsService.settings.autoTranslate && list.isNotEmpty) {
+        final zhNames = await widget.translationService.translateBatchToZh(
+          list.map((e) => e.name).toList(),
+        );
+        if (mounted) {
+          setState(() {
+            for (int i = 0; i < list.length && i < zhNames.length; i++) {
+              final zh = zhNames[i];
+              if (zh.isNotEmpty && zh != list[i].name) {
+                _zhTranslationTitles[list[i].modId] = zh;
+              }
+            }
+          });
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _zhTransError = e.toString();
+        _zhTransLoading = false;
+      });
     }
   }
 
@@ -1044,7 +1100,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             _buildHeaderCard(context, mod, compat, isDesktopWide),
             const SizedBox(height: 8),
 
-            // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置 / 类似）
+            // 2. 紧凑方框选项卡切换栏（简报与详情 / 文件 / 前置 / 汉化 / 类似）
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
@@ -1065,6 +1121,12 @@ class _ModDetailPageState extends State<ModDetailPage> {
                   const SizedBox(width: 6),
                   _buildDetailTabBox(
                     3,
+                    Icons.translate_rounded,
+                    _zhTransLoaded ? '汉化 (${_zhTranslations.length})' : '汉化',
+                  ),
+                  const SizedBox(width: 6),
+                  _buildDetailTabBox(
+                    4,
                     Icons.hub_outlined,
                     _similarLoaded ? '类似 (${_similarMods.length})' : '类似',
                   ),
@@ -1476,6 +1538,14 @@ class _ModDetailPageState extends State<ModDetailPage> {
                   child: _buildRequirementsSection(context, theme, mod),
                 ),
               ),
+            ] else if (_selectedDetailTab == 3) ...[
+              // 语言与配套汉化选项卡
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: _buildLocalizationSection(context, theme, mod),
+                ),
+              ),
             ] else ...[
               // 类似 MOD 推荐选项卡（紧凑左图右文列表，点击后进入对应详情页查看更多）
               Card(
@@ -1488,6 +1558,492 @@ class _ModDetailPageState extends State<ModDetailPage> {
           ],
         ),
       ),
+    );
+  }
+
+  /// 渲染「语言与配套汉化」选项卡：展示支持语言清单、本地实测汉化结果、文件内中文包提示与 N 网配套汉化包一键直达
+  Widget _buildLocalizationSection(
+    BuildContext context,
+    ThemeData theme,
+    NexusMod mod,
+  ) {
+    final langInfo = ModLocalizationService.analyzeRemoteMod(
+      mod,
+      files: _files,
+    );
+
+    // 如果本机已安装了这个 MOD，同时做一次实锤本地目录汉化体检
+    LocalModAuditResult? localAudit;
+    if (_localScan.mods.isNotEmpty) {
+      final auditMap = ModLocalizationService.auditInstalledMods(
+        _localScan.mods
+            .map(
+              (m) => (
+                key: m.folderName,
+                name: m.name,
+                folderName: m.folderName,
+                nexusId: m.nexusId,
+                enabled: m.enabled,
+                probe: m.probe,
+              ),
+            )
+            .toList(),
+      );
+      final targetNorm = mod.name
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fa5]'), '');
+      for (final m in _localScan.mods) {
+        final mNorm = m.name
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fa5]'), '');
+        if ((m.nexusId > 0 && m.nexusId == mod.modId) ||
+            (mNorm.isNotEmpty && mNorm == targetNorm)) {
+          localAudit = auditMap[m.folderName];
+          break;
+        }
+      }
+    }
+
+    final installedIds = widget.settingsService.downloads
+        .where((d) => d.installed && d.modId > 0)
+        .map((d) => d.modId)
+        .toSet();
+
+    final statusColor = switch (langInfo.support) {
+      RemoteChineseSupport.builtInChinese => const Color(0xFF1B8A5A),
+      RemoteChineseSupport.noTextNeeded => theme.colorScheme.outline,
+      RemoteChineseSupport.missingChinese => const Color(0xFFD97706),
+    };
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.translate_rounded,
+              color: theme.colorScheme.primary,
+              size: 17,
+            ),
+            const SizedBox(width: 6),
+            const Expanded(
+              child: Text(
+                '支持语言与配套汉化',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+              ),
+            ),
+            IconButton(
+              tooltip: '重新检索 N 网汉化包',
+              visualDensity: VisualDensity.compact,
+              icon: _zhTransLoading
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 17),
+              onPressed: _zhTransLoading
+                  ? null
+                  : () => _loadChineseTranslations(force: true),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        // 1. N 网语言全景概览卡片
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: statusColor.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: statusColor.withValues(alpha: 0.28)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: statusColor,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      langInfo.support.label,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      langInfo.supportedLanguagesZh.isNotEmpty
+                          ? 'N网标注语言（${langInfo.supportedLanguagesZh.length} 种）'
+                          : 'N网作者未填写语言标签',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (langInfo.supportedLanguagesZh.isNotEmpty) ...[
+                const SizedBox(height: 7),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 5,
+                  children: langInfo.supportedLanguagesZh.map((lang) {
+                    final isZh = lang == '中文';
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isZh
+                            ? const Color(0xFF1B8A5A).withValues(alpha: 0.16)
+                            : theme.colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        lang,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: isZh ? FontWeight.w700 : FontWeight.w500,
+                          color: isZh ? const Color(0xFF1B8A5A) : null,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+              const SizedBox(height: 6),
+              Text(
+                langInfo.summaryHint,
+                style: TextStyle(
+                  fontSize: 11.8,
+                  height: 1.4,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              if (localAudit != null) ...[
+                const Divider(height: 14),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      localAudit.status == LocalChineseStatus.missingChinese
+                          ? Icons.warning_amber_rounded
+                          : Icons.verified_rounded,
+                      size: 15,
+                      color:
+                          localAudit.status == LocalChineseStatus.missingChinese
+                              ? const Color(0xFFD97706)
+                              : const Color(0xFF1B8A5A),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '本机已装实测：${localAudit.detailHint}',
+                        style: const TextStyle(
+                          fontSize: 11.8,
+                          fontWeight: FontWeight.w600,
+                          height: 1.38,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        // 2. 若本 MOD 文件页自带中文补丁文件，直接引导去文件页下载
+        if (langInfo.chineseFiles.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1B8A5A).withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: const Color(0xFF1B8A5A).withValues(alpha: 0.3),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.folder_zip_outlined,
+                  size: 17,
+                  color: Color(0xFF1B8A5A),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '本 MOD 的「文件」页已包含中文补丁：${langInfo.chineseFiles.map((f) => f.name).take(2).join('、')}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _selectedDetailTab = 1),
+                  child: const Text('去下载'),
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        // 3. N 网配套中文汉化包列表
+        if (!langInfo.isTranslationPackItself) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Text(
+                'N 网社区配套中文汉化包',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(width: 6),
+              if (_zhTransLoaded)
+                Text(
+                  '(${_zhTranslations.length})',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: theme.colorScheme.outline,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (_zhTransLoading && _zhTranslations.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 22),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(strokeWidth: 2.4),
+                    SizedBox(height: 8),
+                    Text(
+                      '正在检索 N 网配套中文汉化包...',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (_zhTransError != null && _zhTranslations.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '检索汉化包失败：$_zhTransError',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    const SizedBox(height: 8),
+                    FilledButton.tonal(
+                      onPressed: () => _loadChineseTranslations(force: true),
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (_zhTranslations.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.4),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                langInfo.support == RemoteChineseSupport.builtInChinese
+                    ? '该 MOD 本体已支持中文，通常无需额外安装独立汉化包。'
+                    : '暂未在 N 网搜到以该名称命名的独立中文汉化包（可能已内置中文、或由中文社区在 B站/贴吧/小黑盒 单独发布）。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _zhTranslations.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 6),
+              itemBuilder: (context, idx) {
+                final item = _zhTranslations[idx];
+                final zhTitle = _zhTranslationTitles[item.modId];
+                final showZh = zhTitle != null && zhTitle.isNotEmpty;
+                final isInstalled = InstalledModMatcher.matchRequirement(
+                  req: ModRequirement(
+                    modId: item.modId,
+                    modName: item.name,
+                    notes: '',
+                    url: '',
+                    externalRequirement: false,
+                  ),
+                  localScan: _localScan,
+                  installedDownloadModIds: installedIds,
+                ).state.isInstalled;
+
+                return Material(
+                  color: theme.colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(9),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => ModDetailPage(
+                            modId: item.modId,
+                            initialMod: item,
+                            settingsService: widget.settingsService,
+                            apiService: widget.apiService,
+                            compatService: widget.compatService,
+                            translationService: widget.translationService,
+                            installerService: widget.installerService,
+                            downloadManager: widget.downloadManager,
+                          ),
+                        ),
+                      );
+                      _refreshLocalInstalledScan();
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1B8A5A)
+                                  .withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Center(
+                              child: Text(
+                                '汉',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF1B8A5A),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        showZh ? zhTitle : item.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isInstalled) ...[
+                                      const SizedBox(width: 5),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF1B8A5A)
+                                              .withValues(alpha: 0.16),
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: const Text(
+                                          '已装',
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFF1B8A5A),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                if (showZh && zhTitle != item.name)
+                                  Text(
+                                    item.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: theme.colorScheme.outline,
+                                    ),
+                                  ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  [
+                                    if (item.version.isNotEmpty)
+                                      'v${item.version}',
+                                    if (item.endorsements > 0)
+                                      '👍 ${StardewTheme.formatCount(item.endorsements)}',
+                                    if (item.downloads > 0)
+                                      '⬇️ ${StardewTheme.formatCount(item.downloads)}',
+                                    if (item.updatedAt != null)
+                                      '更新 ${DateFormat('yyyy-MM-dd').format(item.updatedAt!.toLocal())}',
+                                  ].join('  ·  '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 18,
+                            color: theme.colorScheme.outline,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ],
     );
   }
 
@@ -2529,6 +3085,15 @@ class _ModDetailPageState extends State<ModDetailPage> {
     }
 
     final conflictBanner = buildConflictBanner();
+    final langInfo = ModLocalizationService.analyzeRemoteMod(
+      mod,
+      files: _files,
+    );
+    final langColor = switch (langInfo.support) {
+      RemoteChineseSupport.builtInChinese => const Color(0xFF1B8A5A),
+      RemoteChineseSupport.noTextNeeded => theme.colorScheme.outline,
+      RemoteChineseSupport.missingChinese => const Color(0xFFD97706),
+    };
 
     final infoContent = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2559,6 +3124,41 @@ class _ModDetailPageState extends State<ModDetailPage> {
           children: [
             CompatBadge(compat: compat, compact: true),
             PlatformSupportBadge(compat: compat, compact: false),
+            // 醒目语言/汉化状态徽章（无内置中文时点击直接切到「汉化」页一键搜汉化包）
+            InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () {
+                setState(() => _selectedDetailTab = 3);
+                if (!_zhTransLoaded && !_zhTransLoading) {
+                  _loadChineseTranslations();
+                }
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: langColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: langColor.withValues(alpha: 0.35)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.translate_rounded, size: 11.5, color: langColor),
+                    const SizedBox(width: 3),
+                    Text(
+                      langInfo.support == RemoteChineseSupport.missingChinese
+                          ? '无内置中文 · 找汉化'
+                          : langInfo.support.label,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: langColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
             _metaPill(
               ModCategoryGroup.translateRawCategory(mod.categoryName),
             ),
@@ -2577,6 +3177,29 @@ class _ModDetailPageState extends State<ModDetailPage> {
               ),
           ],
         ),
+        if (langInfo.supportedLanguagesZh.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.language_rounded,
+                size: 13.5,
+                color: theme.colorScheme.outline,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  '支持语言：${langInfo.supportedLanguagesZh.take(8).join('、')}${langInfo.supportedLanguagesZh.length > 8 ? ' 等 ${langInfo.supportedLanguagesZh.length} 种' : ''}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (compat.platformReason.isNotEmpty) ...[
           const SizedBox(height: 8),
           Container(
@@ -2723,7 +3346,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
       borderRadius: BorderRadius.circular(8),
       onTap: () {
         setState(() => _selectedDetailTab = index);
-        if (index == 3 && !_similarLoaded && !_similarLoading) {
+        if (index == 3 && !_zhTransLoaded && !_zhTransLoading) {
+          _loadChineseTranslations();
+        }
+        if (index == 4 && !_similarLoaded && !_similarLoading) {
           _loadSimilarMods();
         }
       },

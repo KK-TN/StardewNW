@@ -3,9 +3,10 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../models/mod_models.dart';
 import 'android_storage_service.dart';
+import 'mod_localization_service.dart';
 import 'settings_service.dart';
 
-/// 本地已安装模组的精简快照（用于前置依赖与冲突精准比对）
+/// 本地已安装模组的精简快照（用于前置依赖、冲突与本地汉化体检精准比对）
 class InstalledModSnapshot {
   const InstalledModSnapshot({
     required this.folderName,
@@ -14,6 +15,7 @@ class InstalledModSnapshot {
     required this.nexusId,
     required this.enabled,
     this.uniqueId = '',
+    this.probe = const LocalModI18nProbe(),
   });
 
   final String folderName;
@@ -22,6 +24,7 @@ class InstalledModSnapshot {
   final int nexusId;
   final bool enabled;
   final String uniqueId;
+  final LocalModI18nProbe probe;
 }
 
 /// 前置依赖的本地安装状态
@@ -93,6 +96,7 @@ class InstalledModMatcher {
                   nexusId: int.tryParse(m['nexusId']?.toString() ?? '') ?? 0,
                   enabled: m['enabled'] == true,
                   uniqueId: (m['uniqueId'] ?? '').toString(),
+                  probe: LocalModI18nProbe.fromMap(m),
                 ),
               )
               .toList();
@@ -145,6 +149,7 @@ class InstalledModMatcher {
         final folderName = p.basename(entity.path);
         final enabled = !folderName.startsWith('.');
         final manifest = await _readManifestRecursive(entity, depth: 0);
+        final probe = await ModLocalizationService.probeLocalDirectory(entity);
         found.add(
           InstalledModSnapshot(
             folderName: folderName,
@@ -154,6 +159,7 @@ class InstalledModMatcher {
             nexusId: _extractNexusId(manifest),
             enabled: enabled,
             uniqueId: manifest?['UniqueID']?.toString() ?? '',
+            probe: probe,
           ),
         );
       }

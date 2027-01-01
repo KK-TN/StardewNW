@@ -10,6 +10,7 @@ import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/asset_patch_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
 import 'package:stardew_nw/services/mod_conflict_service.dart';
+import 'package:stardew_nw/services/mod_localization_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
@@ -822,6 +823,137 @@ Fixed a crash in 1.6.
       } finally {
         await tmpDir.delete(recursive: true);
       }
+    });
+  });
+
+  group('ModLocalizationService 在线语言解析与本地汉化体检测试', () {
+    test('能精准识别 N 网多语言标签、独立汉化包交叉匹配、本地缺汉化与无需汉化模组', () {
+      // 1. N 网在线多语言解析：Lookup Anything 带 Chinese/English/Japanese -> 自带中文
+      const lookup = NexusMod(
+        modId: 541,
+        name: 'Lookup Anything',
+        summary: 'See live info',
+        description: '',
+        author: 'Pathoschild',
+        version: '1.55.0',
+        pictureUrl: '',
+        endorsements: 10000,
+        downloads: 500000,
+        categoryName: 'User Interface',
+        updatedAt: null,
+        createdAt: null,
+        tags: ['English', 'Chinese', 'Japanese', 'Korean', 'SMAPI'],
+      );
+      final lookupLang = ModLocalizationService.analyzeRemoteMod(lookup);
+      expect(lookupLang.support, RemoteChineseSupport.builtInChinese);
+      expect(lookupLang.supportedLanguagesZh, containsAll(['中文', '英语', '日语', '韩语']));
+
+      // 2. SVE 无 Chinese 标签 -> 标为无内置中文，提醒查汉化
+      const sve = NexusMod(
+        modId: 3753,
+        name: 'Stardew Valley Expanded',
+        summary: 'Huge expansion',
+        description: '',
+        author: 'FlashShifter',
+        version: '1.15.11',
+        pictureUrl: '',
+        endorsements: 90000,
+        downloads: 3000000,
+        categoryName: 'Expansions',
+        updatedAt: null,
+        createdAt: null,
+        tags: ['English', 'Other languages', 'Content Patcher'],
+      );
+      final sveLang = ModLocalizationService.analyzeRemoteMod(sve);
+      expect(sveLang.support, RemoteChineseSupport.missingChinese);
+
+      // 3. 本地汉化全量体检：自带 zh.json / 已装配套 SVE-Chinese / 仅 default.json 缺汉化 / 纯外观无需汉化
+      final audit = ModLocalizationService.auditInstalledMods(const [
+        (
+          key: 'LookupAnything',
+          name: 'Lookup Anything',
+          folderName: 'LookupAnything',
+          nexusId: 541,
+          enabled: true,
+          probe: LocalModI18nProbe(
+            hasI18nFolder: true,
+            hasChineseI18n: true,
+            i18nLanguages: ['default', 'zh', 'ja'],
+            hasDll: true,
+          ),
+        ),
+        (
+          key: 'SVE',
+          name: 'Stardew Valley Expanded',
+          folderName: '[CP] Stardew Valley Expanded',
+          nexusId: 3753,
+          enabled: true,
+          probe: LocalModI18nProbe(
+            hasI18nFolder: true,
+            hasChineseI18n: false,
+            i18nLanguages: ['default'],
+            hasContentJson: true,
+            contentHasTextKeys: true,
+          ),
+        ),
+        (
+          key: 'SVE_ZH',
+          name: 'Stardew Valley Expanded - Chinese',
+          folderName: '[CP] Stardew Valley Expanded - Chinese',
+          nexusId: 10342,
+          enabled: true,
+          probe: LocalModI18nProbe(
+            hasContentJson: true,
+            contentHasChinese: true,
+          ),
+        ),
+        (
+          key: 'Ridgeside',
+          name: 'Ridgeside Village',
+          folderName: '[CP] Ridgeside Village',
+          nexusId: 7286,
+          enabled: true,
+          probe: LocalModI18nProbe(
+            hasI18nFolder: true,
+            hasChineseI18n: false,
+            i18nLanguages: ['default'],
+            hasContentJson: true,
+            contentHasTextKeys: true,
+          ),
+        ),
+        (
+          key: 'PortraitPack',
+          name: 'Anime Style Skimpy Portraits',
+          folderName: '[CP] Anime Style Skimpy Portraits',
+          nexusId: 35000,
+          enabled: true,
+          probe: LocalModI18nProbe(
+            hasContentJson: true,
+            contentHasChinese: false,
+            contentHasTextKeys: false,
+          ),
+        ),
+      ]);
+
+      expect(audit['LookupAnything']?.status, LocalChineseStatus.builtInChinese);
+      expect(
+        audit['SVE']?.status,
+        LocalChineseStatus.installedTranslationPack,
+      );
+      expect(audit['SVE_ZH']?.status, LocalChineseStatus.isTranslationPackSelf);
+      expect(audit['Ridgeside']?.status, LocalChineseStatus.missingChinese);
+      expect(
+        audit['PortraitPack']?.status,
+        LocalChineseStatus.noTranslationNeeded,
+      );
+
+      // 4. 核心检索名清洗
+      expect(
+        NexusApiService.extractCoreNameForTranslationSearch(
+          '[CP] Stardew Valley Expanded (1.6)',
+        ),
+        'Stardew Valley Expanded',
+      );
     });
   });
 }

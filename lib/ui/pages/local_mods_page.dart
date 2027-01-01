@@ -1,19 +1,23 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
+import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/mod_installer_service.dart';
+import '../../services/mod_localization_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
 import '../../services/translation_service.dart';
+import '../theme/stardew_theme.dart';
 import 'mod_detail_page.dart';
 
-/// 本地已安装模组条目模型（含从 manifest.json UpdateKeys 提取的精确 Nexus Mod ID）
+/// 本地已安装模组条目模型（含从 manifest.json UpdateKeys 提取的精确 Nexus Mod ID 与本地汉化探针）
 class LocalInstalledMod {
   const LocalInstalledMod({
     required this.dirPath,
@@ -25,6 +29,7 @@ class LocalInstalledMod {
     required this.uniqueId,
     required this.nexusId,
     required this.enabled,
+    this.probe = const LocalModI18nProbe(),
   });
 
   final String dirPath;
@@ -36,6 +41,7 @@ class LocalInstalledMod {
   final String uniqueId;
   final int nexusId;
   final bool enabled;
+  final LocalModI18nProbe probe;
 }
 
 /// 本地模组管理页（支持自动中文翻译、中文搜索、一键跳回原 MOD 详情页、启停、卸载与一键清空）
@@ -66,10 +72,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
   List<LocalInstalledMod> _mods = [];
   final Map<String, String> _zhNames = {};
   final Map<String, String> _zhDescs = {};
+  Map<String, LocalModAuditResult> _auditResults = {};
   final Set<String> _resolvingJump = {};
   bool _scanning = false;
   String? _scanError;
-  int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用
+  int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化
   ShizukuStatus _shizukuStatus = ShizukuStatus.unsupported;
 
   @override
@@ -160,6 +167,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
               uniqueId: (m['uniqueId'] ?? '').toString(),
               nexusId: int.tryParse(m['nexusId']?.toString() ?? '') ?? 0,
               enabled: m['enabled'] == true,
+              probe: LocalModI18nProbe.fromMap(m),
             ),
           )
           .toList();
@@ -196,6 +204,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
         final folderName = p.basename(entity.path);
         final isEnabled = !folderName.startsWith('.');
         final manifest = await _readManifestRecursive(entity, depth: 0);
+        final probe = await ModLocalizationService.probeLocalDirectory(entity);
         found.add(
           LocalInstalledMod(
             dirPath: entity.path,
@@ -208,6 +217,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
             uniqueId: manifest?['UniqueID']?.toString() ?? '',
             nexusId: _extractNexusId(manifest),
             enabled: isEnabled,
+            probe: probe,
           ),
         );
       }
@@ -227,9 +237,24 @@ class _LocalModsPageState extends State<LocalModsPage> {
       if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
+    final auditMap = ModLocalizationService.auditInstalledMods(
+      found
+          .map(
+            (m) => (
+              key: m.folderName,
+              name: m.name,
+              folderName: m.folderName,
+              nexusId: m.nexusId,
+              enabled: m.enabled,
+              probe: m.probe,
+            ),
+          )
+          .toList(),
+    );
     if (!mounted) return;
     setState(() {
       _mods = found;
+      _auditResults = auditMap;
       _scanning = false;
     });
     if (widget.settingsService.settings.autoTranslate) {
@@ -323,11 +348,13 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  void _pushDetail(int modId) {
-    Navigator.of(context).push(
+  void _pushDetail(int modId, {NexusMod? initialMod}) {
+    Navigator.of(context)
+        .push(
       MaterialPageRoute(
         builder: (_) => ModDetailPage(
           modId: modId,
+          initialMod: initialMod,
           settingsService: widget.settingsService,
           apiService: widget.apiService,
           compatService: widget.compatService,
@@ -335,6 +362,33 @@ class _LocalModsPageState extends State<LocalModsPage> {
           installerService: widget.installerService,
           downloadManager: widget.downloadManager,
         ),
+      ),
+    )
+        .then((_) {
+      if (mounted) _refreshAll();
+    });
+  }
+
+  /// 为缺少中文汉化的本地模组一键检索 N 网配套中文汉化包（弹窗直接选包下载安装）
+  Future<void> _openFindTranslationSheet(LocalInstalledMod mod) async {
+    final displayTitle = _zhNames[mod.folderName] ?? mod.name;
+    final audit = _auditResults[mod.folderName];
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => _FindTranslationBottomSheet(
+        modName: mod.name,
+        displayTitle: displayTitle,
+        sourceModId: mod.nexusId > 0 ? mod.nexusId : null,
+        auditHint: audit?.detailHint ?? '未检测到中文语言文件',
+        apiService: widget.apiService,
+        translationService: widget.translationService,
+        autoTranslate: widget.settingsService.settings.autoTranslate,
+        onSelectMod: (selected) {
+          Navigator.pop(ctx);
+          _pushDetail(selected.modId, initialMod: selected);
+        },
       ),
     );
   }
@@ -528,6 +582,10 @@ class _LocalModsPageState extends State<LocalModsPage> {
     final visible = _mods.where((m) {
       if (_filterState == 1 && !m.enabled) return false;
       if (_filterState == 2 && m.enabled) return false;
+      if (_filterState == 3) {
+        final st = _auditResults[m.folderName]?.status;
+        if (!m.enabled || st != LocalChineseStatus.missingChinese) return false;
+      }
       if (query.isNotEmpty) {
         final zhName = _zhNames[m.folderName] ?? '';
         final zhDesc = _zhDescs[m.folderName] ?? '';
@@ -541,6 +599,14 @@ class _LocalModsPageState extends State<LocalModsPage> {
 
     final enabledCount = _mods.where((m) => m.enabled).length;
     final disabledCount = _mods.length - enabledCount;
+    final missingZhCount = _mods
+        .where(
+          (m) =>
+              m.enabled &&
+              _auditResults[m.folderName]?.status ==
+                  LocalChineseStatus.missingChinese,
+        )
+        .length;
     final theme = Theme.of(context);
 
     return Scaffold(
@@ -639,36 +705,114 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          ChoiceChip(
-                            label: Text(
-                              '全部 (${_mods.length})',
-                              style: const TextStyle(fontSize: 11.5),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            ChoiceChip(
+                              label: Text(
+                                '全部 (${_mods.length})',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              selected: _filterState == 0,
+                              onSelected: (_) =>
+                                  setState(() => _filterState = 0),
                             ),
-                            selected: _filterState == 0,
-                            onSelected: (_) => setState(() => _filterState = 0),
-                          ),
-                          const SizedBox(width: 6),
-                          ChoiceChip(
-                            label: Text(
-                              '已启用 ($enabledCount)',
-                              style: const TextStyle(fontSize: 11.5),
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              label: Text(
+                                '已启用 ($enabledCount)',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              selected: _filterState == 1,
+                              onSelected: (_) =>
+                                  setState(() => _filterState = 1),
                             ),
-                            selected: _filterState == 1,
-                            onSelected: (_) => setState(() => _filterState = 1),
-                          ),
-                          const SizedBox(width: 6),
-                          ChoiceChip(
-                            label: Text(
-                              '已禁用 ($disabledCount)',
-                              style: const TextStyle(fontSize: 11.5),
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              label: Text(
+                                '已禁用 ($disabledCount)',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              selected: _filterState == 2,
+                              onSelected: (_) =>
+                                  setState(() => _filterState = 2),
                             ),
-                            selected: _filterState == 2,
-                            onSelected: (_) => setState(() => _filterState = 2),
-                          ),
-                        ],
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              avatar: Icon(
+                                Icons.translate_rounded,
+                                size: 14,
+                                color: _filterState == 3
+                                    ? theme.colorScheme.onSecondaryContainer
+                                    : (missingZhCount > 0
+                                        ? const Color(0xFFD97706)
+                                        : theme.colorScheme.outline),
+                              ),
+                              label: Text(
+                                '缺汉化 ($missingZhCount)',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: missingZhCount > 0
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: _filterState == 3
+                                      ? null
+                                      : (missingZhCount > 0
+                                          ? const Color(0xFFB45309)
+                                          : null),
+                                ),
+                              ),
+                              selected: _filterState == 3,
+                              onSelected: (_) =>
+                                  setState(() => _filterState = 3),
+                            ),
+                          ],
+                        ),
                       ),
+                      if (missingZhCount > 0 && _filterState != 3) ...[
+                        const SizedBox(height: 6),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => setState(() => _filterState = 3),
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFD97706)
+                                  .withValues(alpha: 0.10),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: const Color(0xFFD97706)
+                                    .withValues(alpha: 0.30),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.translate_rounded,
+                                  size: 14,
+                                  color: Color(0xFFB45309),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '体检发现 $missingZhCount 个已启用模组暂未检测到中文汉化，点击集中筛选并一键找汉化 →',
+                                    style: const TextStyle(
+                                      fontSize: 11.2,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFFB45309),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -893,6 +1037,22 @@ class _LocalModsPageState extends State<LocalModsPage> {
     final displayDesc =
         (zhDesc != null && zhDesc.isNotEmpty) ? zhDesc : mod.description;
     final isJumping = _resolvingJump.contains(mod.folderName);
+    final audit = _auditResults[mod.folderName];
+    final isMissingZh = audit?.status == LocalChineseStatus.missingChinese;
+
+    Color zhBadgeColor(LocalChineseStatus st) {
+      switch (st) {
+        case LocalChineseStatus.builtInChinese:
+        case LocalChineseStatus.installedTranslationPack:
+          return const Color(0xFF1B8A5A);
+        case LocalChineseStatus.isTranslationPackSelf:
+          return Colors.blue.shade700;
+        case LocalChineseStatus.noTranslationNeeded:
+          return theme.colorScheme.outline;
+        case LocalChineseStatus.missingChinese:
+          return const Color(0xFFD97706);
+      }
+    }
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -996,10 +1156,60 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         ),
                       ),
                     ),
+                  if (audit != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: zhBadgeColor(audit.status)
+                            .withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isMissingZh
+                                ? Icons.translate_rounded
+                                : Icons.check_circle_outline_rounded,
+                            size: 11,
+                            color: zhBadgeColor(audit.status),
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            audit.status.label,
+                            style: TextStyle(
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w700,
+                              color: zhBadgeColor(audit.status),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   Text('作者: ${mod.author}',
                       style: const TextStyle(fontSize: 11.5)),
                 ],
               ),
+              if (audit != null &&
+                  (isMissingZh ||
+                      audit.status ==
+                          LocalChineseStatus.installedTranslationPack)) ...[
+                const SizedBox(height: 3),
+                Text(
+                  audit.detailHint,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.8,
+                    color: isMissingZh
+                        ? const Color(0xFFB45309)
+                        : const Color(0xFF1B8A5A),
+                  ),
+                ),
+              ],
               if (displayDesc.isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Text(
@@ -1016,6 +1226,26 @@ class _LocalModsPageState extends State<LocalModsPage> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
+                  if (isMissingZh)
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        backgroundColor:
+                            const Color(0xFFD97706).withValues(alpha: 0.16),
+                        foregroundColor: const Color(0xFFB45309),
+                      ),
+                      onPressed: () => _openFindTranslationSheet(mod),
+                      icon: const Icon(Icons.translate_rounded, size: 13.5),
+                      label: const Text(
+                        '找汉化',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  if (isMissingZh) const SizedBox(width: 4),
                   TextButton.icon(
                     style: TextButton.styleFrom(
                       visualDensity: VisualDensity.compact,
@@ -1056,6 +1286,304 @@ class _LocalModsPageState extends State<LocalModsPage> {
                   ),
                 ],
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 本地模组「一键找汉化」底部弹出搜索框：实时从 N 网检索该 MOD 的配套中文汉化包并点击直达安装
+class _FindTranslationBottomSheet extends StatefulWidget {
+  const _FindTranslationBottomSheet({
+    required this.modName,
+    required this.displayTitle,
+    required this.sourceModId,
+    required this.auditHint,
+    required this.apiService,
+    required this.translationService,
+    required this.autoTranslate,
+    required this.onSelectMod,
+  });
+
+  final String modName;
+  final String displayTitle;
+  final int? sourceModId;
+  final String auditHint;
+  final NexusApiService apiService;
+  final TranslationService translationService;
+  final bool autoTranslate;
+  final void Function(NexusMod mod) onSelectMod;
+
+  @override
+  State<_FindTranslationBottomSheet> createState() =>
+      _FindTranslationBottomSheetState();
+}
+
+class _FindTranslationBottomSheetState
+    extends State<_FindTranslationBottomSheet> {
+  List<NexusMod> _results = [];
+  final Map<int, String> _zhTitles = {};
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _search();
+  }
+
+  Future<void> _search() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      List<ModRequirement> requiringMods = const [];
+      if (widget.sourceModId != null && widget.sourceModId! > 0) {
+        final detail =
+            await widget.apiService.fetchModDetail(widget.sourceModId!);
+        requiringMods = detail?.requiringMods ?? const [];
+      }
+      final list = await widget.apiService.fetchChineseTranslations(
+        modName: widget.modName,
+        sourceModId: widget.sourceModId,
+        requiringMods: requiringMods,
+        limit: 12,
+      );
+      if (!mounted) return;
+      setState(() {
+        _results = list;
+        _loading = false;
+      });
+      if (widget.autoTranslate && list.isNotEmpty) {
+        final tr = await widget.translationService.translateBatchToZh(
+          list.map((e) => e.name).toList(),
+        );
+        if (mounted) {
+          setState(() {
+            for (int i = 0; i < list.length && i < tr.length; i++) {
+              if (tr[i].isNotEmpty && tr[i] != list[i].name) {
+                _zhTitles[list[i].modId] = tr[i];
+              }
+            }
+          });
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.72,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.translate_rounded,
+                    size: 20,
+                    color: Color(0xFF1B8A5A),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '为「${widget.displayTitle}」找汉化',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Text(
+                          widget.auditHint,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 32),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(strokeWidth: 2.5),
+                        SizedBox(height: 10),
+                        Text(
+                          '正在检索 N 网配套中文汉化包...',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('搜索失败：$_error', textAlign: TextAlign.center),
+                        const SizedBox(height: 10),
+                        FilledButton.tonal(
+                          onPressed: _search,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (_results.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Center(
+                    child: Text(
+                      '暂未在 N 网搜到「${widget.modName}」的独立中文汉化包。\n提示：部分小众 MOD 汉化可能发布在 B站/贴吧，或点开原 MOD 检查是否已更新内置中文。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.5,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _results.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 7),
+                    itemBuilder: (context, idx) {
+                      final item = _results[idx];
+                      final zh = _zhTitles[item.modId];
+                      final showZh = zh != null && zh.isNotEmpty;
+                      return Material(
+                        color: theme.colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.4),
+                        borderRadius: BorderRadius.circular(10),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => widget.onSelectMod(item),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF1B8A5A)
+                                        .withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Center(
+                                    child: Text(
+                                      '汉',
+                                      style: TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xFF1B8A5A),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        showZh ? zh : item.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      if (showZh && zh != item.name)
+                                        Text(
+                                          item.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            color: theme.colorScheme.outline,
+                                          ),
+                                        ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        [
+                                          if (item.version.isNotEmpty)
+                                            'v${item.version}',
+                                          if (item.endorsements > 0)
+                                            '👍 ${StardewTheme.formatCount(item.endorsements)}',
+                                          if (item.downloads > 0)
+                                            '⬇️ ${StardewTheme.formatCount(item.downloads)}',
+                                          if (item.updatedAt != null)
+                                            '更新 ${DateFormat('yyyy-MM-dd').format(item.updatedAt!.toLocal())}',
+                                        ].join('  ·  '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          color: theme
+                                              .colorScheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 18,
+                                  color: theme.colorScheme.outline,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
             ],
           ),
         ),

@@ -350,6 +350,8 @@ class NexusMod {
     required this.createdAt,
     this.adultContent = false,
     this.requirements = const [],
+    this.tags = const [],
+    this.requiringMods = const [],
   });
 
   final int modId;
@@ -367,6 +369,12 @@ class NexusMod {
   final bool adultContent;
   final List<ModRequirement> requirements;
 
+  /// N 网官方标签列表（含语言标签如 Chinese / English / Japanese / Korean 等）
+  final List<String> tags;
+
+  /// 依赖本 MOD 的衍生模组（即 N 网 "Mods requiring this file"，常含社区配套汉化包）
+  final List<ModRequirement> requiringMods;
+
   /// N 网原页面 URL
   String get nexusPageUrl => 'https://www.nexusmods.com/stardewvalley/mods/$modId';
 
@@ -383,6 +391,15 @@ class NexusMod {
     final reqContainer = json['modRequirements'] as Map<String, dynamic>?;
     final nexusReqs = reqContainer?['nexusRequirements'] as Map<String, dynamic>?;
     final reqNodes = nexusReqs?['nodes'] as List<dynamic>? ?? const [];
+    final requiringPage =
+        reqContainer?['modsRequiringThisMod'] as Map<String, dynamic>?;
+    final requiringNodes =
+        requiringPage?['nodes'] as List<dynamic>? ?? const [];
+    final rawTags = json['tags'] as List<dynamic>? ?? const [];
+    final parsedTags = rawTags
+        .map((t) => t is Map ? (t['name'] ?? '').toString().trim() : t.toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
 
     return NexusMod(
       modId: int.tryParse(json['modId']?.toString() ?? '') ?? 0,
@@ -399,6 +416,11 @@ class NexusMod {
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? ''),
       adultContent: json['adultContent'] == true,
       requirements: reqNodes
+          .whereType<Map<String, dynamic>>()
+          .map(ModRequirement.fromJson)
+          .toList(),
+      tags: parsedTags,
+      requiringMods: requiringNodes
           .whereType<Map<String, dynamic>>()
           .map(ModRequirement.fromJson)
           .toList(),
