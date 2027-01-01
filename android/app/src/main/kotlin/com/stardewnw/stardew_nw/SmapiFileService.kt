@@ -54,9 +54,8 @@ class SmapiFileService : ISmapiFileService.Stub {
             obj.put("description", manifest?.optString("Description") ?: "")
             obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
             obj.put("nexusId", extractNexusId(manifest))
-            obj.put("dependencyUniqueIds", extractDependencyUniqueIds(manifest))
             obj.put("enabled", enabled)
-            // 同步采集本地 i18n 与 content.json 汉化特征，支撑「缺汉化」一键体检
+            // 同步采集本地 i18n、多子 manifest UniqueID、HasMod 与 content.json 汉化特征
             attachLocalizationProbe(child, obj)
             arr.put(obj)
         }
@@ -548,7 +547,7 @@ class SmapiFileService : ISmapiFileService.Stub {
         targetNames: Set<String>,
         out: MutableList<String>
     ) {
-        if (depth > 6) return
+        if (depth > 8) return
         val rootPath = modRoot.absolutePath.trimEnd(File.separatorChar) + File.separator
         for (item in current.listFiles() ?: emptyArray()) {
             if (item.isDirectory) {
@@ -637,30 +636,6 @@ class SmapiFileService : ISmapiFileService.Stub {
         return 0
     }
 
-    private fun extractDependencyUniqueIds(manifest: JSONObject?): JSONArray {
-        val out = JSONArray()
-        if (manifest == null) return out
-        val seen = linkedSetOf<String>()
-        fun addUid(raw: String?) {
-            val u = raw?.trim() ?: return
-            if (u.isNotEmpty() && seen.add(u.lowercase())) {
-                out.put(u)
-            }
-        }
-        val cpf = manifest.optJSONObject("ContentPackFor")
-        if (cpf != null) {
-            addUid(cpf.optString("UniqueID"))
-        }
-        val deps = manifest.optJSONArray("Dependencies")
-        if (deps != null) {
-            for (i in 0 until deps.length()) {
-                val depObj = deps.optJSONObject(i) ?: continue
-                addUid(depObj.optString("UniqueID"))
-            }
-        }
-        return out
-    }
-
     private fun parseManifest(file: File): JSONObject? {
         return try {
             val raw = file.readText(Charsets.UTF_8)
@@ -675,9 +650,9 @@ class SmapiFileService : ISmapiFileService.Stub {
 
     /**
      * 轻量探测单个本地 MOD 目录的语言文件与中文汉化特征：
-     * 1. 检查 i18n/ 目录及 zh*.json；
-     * 2. 检查是否含 .dll 代码插件；
-     * 3. 若含 content.json，读取前 32KB 判断是否内嵌中文或包含英文对话/任务/物品文本键。
+     * 1. 检查多层 i18n/ 目录及 zh*.json / cn.json / chs.json，以及被覆盖为中文的 default.json；
+     * 2. 收录全部子 manifest.json 的 UniqueID / Dependencies / ContentPackFor；
+     * 3. 对全部 content.json 与最多 32 个子 JSON 做首尾双头抽样，同时提取 "HasMod" 目标 UniqueID。
      */
     private fun attachLocalizationProbe(modDir: File, outObj: JSONObject) {
         var hasI18n = false
@@ -688,6 +663,10 @@ class SmapiFileService : ISmapiFileService.Stub {
         var manifestRelPath = ""
         var hasManifestBackup = false
         val i18nLangs = linkedSetOf<String>()
+        val depUids = linkedSetOf<String>()
+        val depSeenLower = hashSetOf<String>()
+        val allUids = linkedSetOf<String>()
+        val uidSeenLower = hashSetOf<String>()
         var hasContentJson = false
         var contentHasZh = false
         var contentHasTextKeys = false
@@ -695,7 +674,10 @@ class SmapiFileService : ISmapiFileService.Stub {
         var extraJsonChecked = 0
 
         val modRootPrefix = modDir.absolutePath.trimEnd(File.separatorChar) + File.separator
-        val zhCodeSet = setOf("zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hans", "zh-hant")
+        val zhCodeSet = setOf(
+            "zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "zh-hk", "zh_hk",
+            "zh-hans", "zh_hans", "zh-hant", "zh_hant", "cn", "chs", "cht", "chinese"
+        )
         val textKeyRegex = Regex(
             "(Characters/Dialogue|Data/Events|Strings/|Data/mail|Data/Quests|" +
                 "Data/ObjectInformation|Data/Objects|Data/Festivals|Data/EngagementDialogue|" +
@@ -704,26 +686,59 @@ class SmapiFileService : ISmapiFileService.Stub {
         )
         val cnCharRegex = Regex("[\\u4e00-\\u9fa5]")
         val zhLangCondRegex = Regex("\"Language\"\\s*:\\s*\"zh\"", RegexOption.IGNORE_CASE)
+        val hasModRegex = Regex("\"HasMod\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
 
         fun relOf(f: File): String = f.absolutePath.removePrefix(modRootPrefix).replace("\\", "/")
 
-        fun sampleContainsChinese(file: File, maxBytes: Int, minChars: Int): Boolean {
-            return try {
-                FileInputStream(file).use { fis ->
-                    val buf = ByteArray(maxBytes)
-                    val read = fis.read(buf)
-                    if (read <= 0) return false
-                    val sample = String(buf, 0, read, Charsets.UTF_8)
-                    val cnCount = cnCharRegex.findAll(sample).take(minChars).count()
-                    cnCount >= minChars || zhLangCondRegex.containsMatchIn(sample)
+        fun addDepUid(raw: String?) {
+            if (raw.isNullOrBlank()) return
+            for (part in raw.split(",")) {
+                val u = part.trim()
+                if (u.isNotEmpty() && !u.contains(" ") && u.contains(".") && depSeenLower.add(u.lowercase())) {
+                    depUids.add(u)
                 }
-            } catch (_: Exception) {
-                false
             }
         }
 
+        fun addSelfUid(raw: String?) {
+            val u = raw?.trim() ?: return
+            if (u.isNotEmpty() && uidSeenLower.add(u.lowercase())) {
+                allUids.add(u)
+            }
+        }
+
+        fun readHeadAndTailText(file: File, chunkBytes: Int): String {
+            return try {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    val len = raf.length()
+                    if (len <= 0L) return ""
+                    val headLen = minOf(len, chunkBytes.toLong()).toInt()
+                    val headBuf = ByteArray(headLen)
+                    raf.readFully(headBuf)
+                    val head = String(headBuf, Charsets.UTF_8)
+                    if (len <= chunkBytes.toLong()) return head
+                    val tailOffset = if (len > chunkBytes.toLong() * 2L) len - chunkBytes.toLong() else chunkBytes.toLong()
+                    val tailLen = minOf(len - tailOffset, chunkBytes.toLong()).toInt()
+                    if (tailLen <= 0) return head
+                    raf.seek(tailOffset)
+                    val tailBuf = ByteArray(tailLen)
+                    raf.readFully(tailBuf)
+                    head + "\n" + String(tailBuf, Charsets.UTF_8)
+                }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        fun sampleContainsChinese(file: File, chunkBytes: Int, minChars: Int): Boolean {
+            val sample = readHeadAndTailText(file, chunkBytes)
+            if (sample.isEmpty()) return false
+            val cnCount = cnCharRegex.findAll(sample).take(minChars).count()
+            return cnCount >= minChars || zhLangCondRegex.containsMatchIn(sample)
+        }
+
         fun walk(dir: File, depth: Int) {
-            if (depth > 4) return
+            if (depth > 5) return
             for (item in dir.listFiles() ?: emptyArray()) {
                 val lower = item.name.lowercase()
                 if (item.isDirectory) {
@@ -738,11 +753,16 @@ class SmapiFileService : ISmapiFileService.Stub {
                                     val code = f.nameWithoutExtension.lowercase()
                                     i18nLangs.add(code)
                                     if (zhCodeSet.contains(code)) hasZhI18n = true
-                                    if (code == "default" || code == "en") {
+                                    if (code == "default" ||
+                                        code == "en" ||
+                                        code == "en-us" ||
+                                        code == "en_us" ||
+                                        code == "en-gb" ||
+                                        code == "english") {
                                         if (code == "default" || i18nDefaultRelPath.isEmpty()) {
                                             i18nDefaultRelPath = relOf(f)
                                         }
-                                        // 兼容直接覆盖 i18n/default.json 的社区汉化补丁：检查真实内容是否已变中文
+                                        // 兼容直接覆盖 i18n/default.json 的社区汉化补丁：首尾双头抽样检查是否已变中文
                                         if (!defaultI18nHasZh && sampleContainsChinese(f, 32768, 4)) {
                                             defaultI18nHasZh = true
                                         }
@@ -750,41 +770,54 @@ class SmapiFileService : ISmapiFileService.Stub {
                                 }
                             }
                         }
-                    } else if (depth < 3 && !lower.startsWith(".")) {
+                    } else if (depth < 4 && !lower.startsWith(".")) {
                         walk(item, depth + 1)
                     }
                 } else if (item.isFile) {
-                    if (lower == "manifest.json" && depth <= 1 && manifestRelPath.isEmpty()) {
-                        manifestRelPath = relOf(item)
-                        if (File(item.absolutePath + ".stardewnw_orig").exists()) {
-                            hasManifestBackup = true
+                    if (lower == "manifest.json" && depth <= 3) {
+                        if (depth <= 1 && manifestRelPath.isEmpty()) {
+                            manifestRelPath = relOf(item)
+                            if (File(item.absolutePath + ".stardewnw_orig").exists()) {
+                                hasManifestBackup = true
+                            }
+                        }
+                        val mObj = parseManifest(item)
+                        if (mObj != null) {
+                            addSelfUid(mObj.optString("UniqueID"))
+                            mObj.optJSONObject("ContentPackFor")?.let { addDepUid(it.optString("UniqueID")) }
+                            val deps = mObj.optJSONArray("Dependencies")
+                            if (deps != null) {
+                                for (i in 0 until deps.length()) {
+                                    deps.optJSONObject(i)?.let { addDepUid(it.optString("UniqueID")) }
+                                }
+                            }
                         }
                     } else if (lower.endsWith(".dll")) {
                         hasDll = true
-                    } else if (lower == "content.json" && !hasContentJson) {
+                    } else if (lower == "content.json") {
                         hasContentJson = true
-                        try {
-                            FileInputStream(item).use { fis ->
-                                val buf = ByteArray(65536)
-                                val read = fis.read(buf)
-                                if (read > 0) {
-                                    val sample = String(buf, 0, read, Charsets.UTF_8)
-                                    val cnCount = cnCharRegex.findAll(sample).take(6).count()
-                                    contentHasZh = cnCount >= 6 || zhLangCondRegex.containsMatchIn(sample)
-                                    contentHasTextKeys = textKeyRegex.containsMatchIn(sample)
-                                }
+                        val sample = readHeadAndTailText(item, 65536)
+                        if (sample.isNotEmpty()) {
+                            val cnCount = cnCharRegex.findAll(sample).take(4).count()
+                            if (cnCount >= 4 || zhLangCondRegex.containsMatchIn(sample)) {
+                                contentHasZh = true
                             }
-                        } catch (_: Exception) {
+                            if (textKeyRegex.containsMatchIn(sample)) {
+                                contentHasTextKeys = true
+                            }
+                            for (m in hasModRegex.findAll(sample)) {
+                                addDepUid(m.groupValues[1])
+                            }
                         }
                     } else if (lower.endsWith(".json") &&
                         lower != "manifest.json" &&
                         lower != "config.json" &&
                         !contentHasZh &&
-                        extraJsonChecked < 8
+                        extraJsonChecked < 32
                     ) {
                         // 兼容覆盖式汉化直接改了 assets/*.json 或 data/*.json 的场景
                         extraJsonChecked++
-                        if (sampleContainsChinese(item, 12288, 6)) {
+                        if (sampleContainsChinese(item, 16384, 4)) {
                             contentHasZh = true
                         }
                     }
@@ -803,6 +836,12 @@ class SmapiFileService : ISmapiFileService.Stub {
         val langArr = JSONArray()
         for (l in i18nLangs) langArr.put(l)
         outObj.put("i18nLanguages", langArr)
+        val depArr = JSONArray()
+        for (u in depUids) depArr.put(u)
+        outObj.put("dependencyUniqueIds", depArr)
+        val allUidArr = JSONArray()
+        for (u in allUids) allUidArr.put(u)
+        outObj.put("allUniqueIds", allUidArr)
         outObj.put("hasContentJson", hasContentJson)
         outObj.put("contentHasChinese", contentHasZh)
         outObj.put("contentHasTextKeys", contentHasTextKeys)

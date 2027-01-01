@@ -31,6 +31,8 @@ class SettingsService extends ChangeNotifier {
   static const _kDarkMode = 'dark_mode';
   static const _kOnlyCompat16 = 'only_compat_16';
   static const _kShowAdult = 'show_adult_content';
+  static const _kFollowSystemFont = 'follow_system_font_v1';
+  static const _kFontScale = 'custom_font_scale_v1';
   static const _kUserProfile = 'nexus_user_profile_v1';
   static const _kWebDavConfig = 'webdav_sync_config_v1';
 
@@ -106,6 +108,8 @@ class SettingsService extends ChangeNotifier {
       darkMode: _prefs?.getBool(_kDarkMode) ?? false,
       onlyCompatible16: _prefs?.getBool(_kOnlyCompat16) ?? false,
       showAdultContent: _prefs?.getBool(_kShowAdult) ?? false,
+      followSystemFont: _prefs?.getBool(_kFollowSystemFont) ?? true,
+      fontScale: (_prefs?.getDouble(_kFontScale) ?? 1.0).clamp(0.80, 1.30).toDouble(),
     );
 
     final userRaw = _prefs?.getString(_kUserProfile);
@@ -294,6 +298,16 @@ class SettingsService extends ChangeNotifier {
     await _prefs?.setBool(_kDarkMode, next.darkMode);
     await _prefs?.setBool(_kOnlyCompat16, next.onlyCompatible16);
     await _prefs?.setBool(_kShowAdult, next.showAdultContent);
+    await _prefs?.setBool(_kFollowSystemFont, next.followSystemFont);
+    await _prefs?.setDouble(
+      _kFontScale,
+      next.fontScale.clamp(0.80, 1.30).toDouble(),
+    );
+    notifyListeners();
+  }
+
+  /// 通知本地模组页强制重新扫描磁盘（用于覆盖汉化、重复装入等文件变更场景）
+  void notifyLocalModsMutated() {
     notifyListeners();
   }
 

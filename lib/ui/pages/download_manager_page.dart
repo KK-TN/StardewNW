@@ -248,7 +248,22 @@ class DownloadManagerPage extends StatelessWidget {
     }
     if (!context.mounted) return 'handled';
 
+    // 若自动按文件名反查未命中候选（例如全新新增文件或嵌套差异），拉取全部已装 MOD 供用户手动指定合并目标
+    List<InstalledModSnapshot> fallbackInstalledMods = const [];
+    if (candidates.isEmpty) {
+      try {
+        final scan = await InstalledModMatcher.scanLocalMods(settingsService);
+        fallbackInstalledMods = List<InstalledModSnapshot>.from(scan.mods)
+          ..sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          );
+      } catch (_) {}
+    }
+    if (!context.mounted) return 'handled';
+
     int selectedIdx = 0;
+    String? manualTargetFolder =
+        fallbackInstalledMods.isNotEmpty ? fallbackInstalledMods.first.folderName : null;
     // 为每个候选记录用户微调后的覆盖路径（当同一 MOD 内有多个同名文件时可手动切换）
     final customRelPaths = <int, Map<String, String>>{};
 
@@ -303,12 +318,40 @@ class DownloadManagerPage extends StatelessWidget {
                                 const Color(0xFFD97706).withValues(alpha: 0.35),
                           ),
                         ),
-                        child: const Text(
-                          '暂未在当前 Mods 目录中找到包含同名原文件的已安装模组。\n\n'
-                          '请先下载并安装该补丁的「前置主 MOD」，装好后再回到这里点击安装，软件即可自动锁定位置并一键覆盖！',
-                          style: TextStyle(fontSize: 12.2, height: 1.45),
+                        child: Text(
+                          fallbackInstalledMods.isNotEmpty
+                              ? '未自动匹配到同名原文件（可能是新增的汉化/补丁文件），你可以在下方手动选择要合并覆盖进去的目标已安装 MOD：'
+                              : '暂未在当前 Mods 目录中找到包含同名原文件的已安装模组。\n\n请先下载并安装该补丁的「前置主 MOD」，装好后再回到这里点击安装，软件即可自动锁定位置并一键覆盖！',
+                          style: const TextStyle(fontSize: 12.2, height: 1.45),
                         ),
                       ),
+                      if (fallbackInstalledMods.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: manualTargetFolder,
+                          decoration: const InputDecoration(
+                            labelText: '选择目标已安装 MOD 目录',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          items: fallbackInstalledMods
+                              .map(
+                                (m) => DropdownMenuItem<String>(
+                                  value: m.folderName,
+                                  child: Text(
+                                    '${m.name} (${m.folderName})',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (v) {
+                            setDialogState(() => manualTargetFolder = v);
+                          },
+                        ),
+                      ],
                     ] else ...[
                       Text(
                         '已为你找到 ${candidates.length} 个包含同名文件的已安装 MOD（默认选中最匹配项）：',
@@ -524,6 +567,13 @@ class DownloadManagerPage extends StatelessWidget {
                   onPressed: () => Navigator.pop(ctx, 'patch'),
                   icon: const Icon(Icons.bolt_rounded, size: 16),
                   label: const Text('一键覆盖替换'),
+                )
+              else if (manualTargetFolder != null &&
+                  manualTargetFolder!.isNotEmpty)
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'manual_patch'),
+                  icon: const Icon(Icons.bolt_rounded, size: 16),
+                  label: const Text('覆盖到所选 MOD'),
                 ),
             ],
           );
@@ -535,6 +585,46 @@ class DownloadManagerPage extends StatelessWidget {
     if (action == 'open_mod') {
       if (onOpenModDetail != null && rec.modId > 0) {
         onOpenModDetail!(rec.modId);
+      }
+      return 'handled';
+    }
+    if (action == 'manual_patch' &&
+        manualTargetFolder != null &&
+        manualTargetFolder!.isNotEmpty) {
+      final manualMappings = inspection.patchEntries
+          .map(
+            (e) => PatchFileMapping(
+              zipEntryPath: e.rawEntryPath,
+              fileName: e.fileName,
+              targetRelPath: e.normalizedRelPath,
+              exactSubpathMatch: true,
+            ),
+          )
+          .toList();
+      try {
+        final replaced = await AssetPatchService.applyPatchFromStagingDir(
+          modsDir: targetModsDir,
+          stagingDir: stagingDir,
+          targetModFolder: manualTargetFolder!,
+          mappings: manualMappings,
+          useAndroidShizuku: useAndroidShizuku,
+        );
+        if (replaced <= 0) {
+          throw Exception('未成功写入覆盖文件（返回码 $replaced）');
+        }
+        await settingsService.markInstalled(rec.localPath);
+        settingsService.notifyLocalModsMutated();
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '覆盖成功！已将 $replaced 个文件写入「$manualTargetFolder」，本地模组状态已同步刷新。',
+            ),
+          ),
+        );
+      } catch (e) {
+        messenger.showSnackBar(
+          SnackBar(content: Text('补丁覆盖失败：$e')),
+        );
       }
       return 'handled';
     }
@@ -565,6 +655,7 @@ class DownloadManagerPage extends StatelessWidget {
         throw Exception('未成功写入覆盖文件（返回码 $replaced）');
       }
       await settingsService.markInstalled(rec.localPath);
+      settingsService.notifyLocalModsMutated();
       messenger.showSnackBar(
         SnackBar(
           content: Text(
@@ -575,6 +666,230 @@ class DownloadManagerPage extends StatelessWidget {
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(content: Text('补丁覆盖失败：$e')),
+      );
+    }
+    return 'handled';
+  }
+
+  /// 带 manifest.json 的覆写式汉化/更新包检测：
+  /// 许多社区汉化作者直接复制原 MOD 目录结构（保留与原 MOD 相同的 UniqueID，但修改了外层文件夹名），
+  /// 若直接按普通模组安装会变成两个同 UniqueID 冲突目录、不弹任何提示且原 MOD 依然缺汉化。
+  /// 此检测会主动弹出确认框，一键将补丁内全部文件精准合并覆盖到已有原 MOD 目录内！
+  Future<String> _tryHandleSameUniqueIdOverlayInstall({
+    required BuildContext context,
+    required DownloadedModRecord rec,
+    required Directory stagingDir,
+    required String targetModsDir,
+    required bool useAndroidShizuku,
+    required bool canAccessModsDir,
+  }) async {
+    if (!canAccessModsDir || targetModsDir.trim().isEmpty) {
+      return 'fallback_normal';
+    }
+    final packages = await AssetPatchService.inspectStagingModPackages(stagingDir);
+    if (packages.isEmpty || !context.mounted) {
+      return 'fallback_normal';
+    }
+
+    final scan = await InstalledModMatcher.scanLocalMods(settingsService);
+    if (scan.mods.isEmpty || !context.mounted) {
+      return 'fallback_normal';
+    }
+
+    // 建立本地已装 MOD 的 UniqueID(小写) -> InstalledModSnapshot 映射（兼容多子组件大扩展包）
+    final localByUid = <String, InstalledModSnapshot>{};
+    for (final m in scan.mods) {
+      final uid = m.uniqueId.trim().toLowerCase();
+      if (uid.isNotEmpty) {
+        localByUid[uid] = m;
+      }
+      for (final subUid in m.probe.allUniqueIds) {
+        final lower = subUid.trim().toLowerCase();
+        if (lower.isNotEmpty) {
+          localByUid.putIfAbsent(lower, () => m);
+        }
+      }
+    }
+
+    final matchedPairs =
+        <({StagingModPackage pkg, InstalledModSnapshot target})>[];
+    for (final pkg in packages) {
+      final uid = pkg.uniqueId.trim().toLowerCase();
+      if (uid.isEmpty) continue;
+      final existing = localByUid[uid];
+      if (existing != null) {
+        matchedPairs.add((pkg: pkg, target: existing));
+      }
+    }
+    if (matchedPairs.isEmpty || !context.mounted) {
+      return 'fallback_normal';
+    }
+
+    final isLikelyTranslationOrOverlay = matchedPairs.any(
+      (pair) =>
+          pair.pkg.hasChineseFiles ||
+          pair.pkg.folderName.toLowerCase() !=
+              pair.target.folderName.toLowerCase() ||
+          RegExp(r'(chinese|中文|汉化|漢化|patch|覆盖|补丁)', caseSensitive: false)
+              .hasMatch('${rec.modName} ${rec.fileName}'),
+    );
+
+    final messenger = ScaffoldMessenger.of(context);
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                isLikelyTranslationOrOverlay
+                    ? Icons.translate_rounded
+                    : Icons.system_update_alt_rounded,
+                color: const Color(0xFF1B8A5A),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isLikelyTranslationOrOverlay
+                      ? '检测到同 MOD 覆盖/汉化包'
+                      : '检测到已安装的同 MOD 更新包',
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 380, maxWidth: 440),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '该压缩包内的 UniqueID 与你本地已安装的 MOD 完全一致。若直接新建文件夹安装会导致 SMAPI 报重复冲突红字，建议直接合并覆盖进原 MOD 目录：',
+                    style: TextStyle(
+                      fontSize: 12.2,
+                      height: 1.45,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  ...matchedPairs.map((pair) {
+                    final previewFiles = pair.pkg.fileRelPaths
+                        .take(4)
+                        .join('、');
+                    final extra = pair.pkg.fileRelPaths.length > 4
+                        ? ' 等 ${pair.pkg.fileRelPaths.length} 个文件'
+                        : '（共 ${pair.pkg.fileRelPaths.length} 个文件）';
+                    return Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1B8A5A).withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: const Color(0xFF1B8A5A).withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '目标 MOD：${pair.target.name}',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '覆盖到目录：${pair.target.folderName}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: theme.colorScheme.outline,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '写入文件：$previewFiles$extra',
+                            style: const TextStyle(fontSize: 11.5, height: 1.35),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'normal'),
+              child: const Text('仍独立安装'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, 'merge'),
+              icon: const Icon(Icons.bolt_rounded, size: 16),
+              label: const Text('合并覆盖到原 MOD'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (action == 'normal') return 'fallback_normal';
+    if (action != 'merge') return 'handled';
+
+    try {
+      int totalWritten = 0;
+      final matchedUids = <String>{};
+      for (final pair in matchedPairs) {
+        matchedUids.add(pair.pkg.uniqueId.trim().toLowerCase());
+        totalWritten += await AssetPatchService.mergeModPackageIntoExisting(
+          modsDir: targetModsDir,
+          stagingDir: stagingDir,
+          pkg: pair.pkg,
+          targetModFolder: pair.target.folderName,
+          useAndroidShizuku: useAndroidShizuku,
+        );
+      }
+      // 若压缩包里还附带其他尚未安装的子组件，顺手装入 Mods 避免漏掉组件
+      for (final pkg in packages) {
+        final uid = pkg.uniqueId.trim().toLowerCase();
+        if (uid.isNotEmpty && matchedUids.contains(uid)) continue;
+        final destName = pkg.folderName.isNotEmpty
+            ? pkg.folderName
+            : p.basenameWithoutExtension(rec.localPath);
+        totalWritten += await AssetPatchService.mergeModPackageIntoExisting(
+          modsDir: targetModsDir,
+          stagingDir: stagingDir,
+          pkg: pkg,
+          targetModFolder: destName,
+          useAndroidShizuku: useAndroidShizuku,
+        );
+      }
+
+      if (totalWritten <= 0) {
+        throw Exception('未写入任何覆盖文件');
+      }
+      await settingsService.markInstalled(rec.localPath);
+      settingsService.notifyLocalModsMutated();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '覆盖成功！已合并写入 $totalWritten 个文件到原 MOD 目录，本地模组状态已自动刷新。',
+          ),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('合并覆盖失败：$e')),
       );
     }
     return 'handled';
@@ -854,6 +1169,20 @@ class DownloadManagerPage extends StatelessWidget {
                               return;
                             }
 
+                            // 预检是否为「带同 UniqueID 的覆盖式汉化/更新包」
+                            final overlayStatus =
+                                await _tryHandleSameUniqueIdOverlayInstall(
+                              context: context,
+                              rec: rec,
+                              stagingDir: stagingDir,
+                              targetModsDir: targetDir,
+                              useAndroidShizuku: shizuku == ShizukuStatus.ready,
+                              canAccessModsDir: shizuku == ShizukuStatus.ready,
+                            );
+                            if (overlayStatus == 'handled' || !context.mounted) {
+                              return;
+                            }
+
                             if (shizuku == ShizukuStatus.ready) {
                               final fallbackName =
                                   p.basenameWithoutExtension(rec.localPath);
@@ -867,6 +1196,7 @@ class DownloadManagerPage extends StatelessWidget {
                                 throw Exception('未写入任何有效文件（错误码 $count）');
                               }
                               await settingsService.markInstalled(rec.localPath);
+                              settingsService.notifyLocalModsMutated();
                               messenger.showSnackBar(
                                 SnackBar(
                                   content: Text(
@@ -934,6 +1264,21 @@ class DownloadManagerPage extends StatelessWidget {
                               return;
                             }
 
+                            // 预检是否为「带同 UniqueID 的覆盖式汉化/更新包」
+                            final overlayStatus =
+                                await _tryHandleSameUniqueIdOverlayInstall(
+                              context: context,
+                              rec: rec,
+                              stagingDir: stagingDir,
+                              targetModsDir: modsDir,
+                              useAndroidShizuku: false,
+                              canAccessModsDir: modsDir.trim().isNotEmpty &&
+                                  Directory(modsDir).existsSync(),
+                            );
+                            if (overlayStatus == 'handled' || !context.mounted) {
+                              return;
+                            }
+
                             final msg =
                                 await installerService.extractZipToModsDir(
                               zipPath: rec.localPath,
@@ -941,6 +1286,7 @@ class DownloadManagerPage extends StatelessWidget {
                               existingStagingDir: stagingDir,
                             );
                             await settingsService.markInstalled(rec.localPath);
+                            settingsService.notifyLocalModsMutated();
                             messenger.showSnackBar(SnackBar(content: Text(msg)));
                           } catch (e) {
                             messenger.showSnackBar(

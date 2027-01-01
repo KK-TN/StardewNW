@@ -1,3 +1,5 @@
+import 'package:flutter/painting.dart';
+
 // 星露谷NW 核心数据模型定义
 
 /// N 网 MOD 列表排序方式
@@ -541,6 +543,8 @@ class AppSettings {
     this.darkMode = false,
     this.onlyCompatible16 = false,
     this.showAdultContent = false,
+    this.followSystemFont = true,
+    this.fontScale = 1.0,
   });
 
   /// 是否启用 N 网 Premium 会员直链下载模式
@@ -569,6 +573,18 @@ class AppSettings {
   /// 是否已通过 18+ 年龄确认并显示成人限制内容
   final bool showAdultContent;
 
+  /// 是否跟随手机/电脑系统默认字体大小（开启后完全使用系统字体缩放，不强行覆盖）
+  final bool followSystemFont;
+
+  /// 关闭「跟随系统默认字体」后的自定义全局字体缩放倍率（0.80 ~ 1.30）
+  final double fontScale;
+
+  /// 计算当前应生效的全局 TextScaler
+  TextScaler resolveTextScaler(TextScaler systemScaler) {
+    if (followSystemFont) return systemScaler;
+    return TextScaler.linear(fontScale.clamp(0.80, 1.30).toDouble());
+  }
+
   AppSettings copyWith({
     bool? isPremiumAccount,
     String? nexusApiKey,
@@ -580,6 +596,8 @@ class AppSettings {
     bool? darkMode,
     bool? onlyCompatible16,
     bool? showAdultContent,
+    bool? followSystemFont,
+    double? fontScale,
   }) {
     return AppSettings(
       isPremiumAccount: isPremiumAccount ?? this.isPremiumAccount,
@@ -592,6 +610,8 @@ class AppSettings {
       darkMode: darkMode ?? this.darkMode,
       onlyCompatible16: onlyCompatible16 ?? this.onlyCompatible16,
       showAdultContent: showAdultContent ?? this.showAdultContent,
+      followSystemFont: followSystemFont ?? this.followSystemFont,
+      fontScale: fontScale ?? this.fontScale,
     );
   }
 }

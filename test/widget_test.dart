@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1315,6 +1316,156 @@ Fixed a crash in 1.6.
       expect(svc.isEndorsed(1915), isTrue);
       await svc.setEndorsed(1915, false);
       expect(svc.isEndorsed(1915), isFalse);
+    });
+  });
+
+  group('字体跟随系统调节、同 UniqueID 覆盖汉化弹窗与深层中文探测回归测试', () {
+    test('AppSettings 字体设置默认跟随系统，关闭后按自定义比例缩放并持久化', () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = SettingsService();
+      await svc.init();
+
+      // 默认开启「跟随系统默认字体」
+      expect(svc.settings.followSystemFont, isTrue);
+      const sysScaler = TextScaler.linear(1.25);
+      expect(svc.settings.resolveTextScaler(sysScaler), sysScaler);
+
+      // 关闭跟随系统，改为 90% 紧凑字号
+      await svc.updateSettings(
+        svc.settings.copyWith(followSystemFont: false, fontScale: 0.90),
+      );
+      expect(
+        svc.settings.resolveTextScaler(sysScaler),
+        const TextScaler.linear(0.90),
+      );
+
+      // 重新初始化后仍记住用户的字体设置
+      final svc2 = SettingsService();
+      await svc2.init();
+      expect(svc2.settings.followSystemFont, isFalse);
+      expect(svc2.settings.fontScale, closeTo(0.90, 0.001));
+    });
+
+    test('带说明文档与多层外壳的补丁可正常弹窗识别，且同 UniqueID 覆盖包可精准合并进原目录', () async {
+      // 1. 含中文安装说明.txt、预览图.jpg 与两层包装目录的纯补丁包能剥壳并正确识别为补丁
+      final inspected = AssetPatchService.inspectArchiveEntries(const [
+        (path: '安装说明必看.txt', size: 200),
+        (path: '效果预览.jpg', size: 50000),
+        (path: '中文汉化包/原MOD名/i18n/zh.json', size: 1024),
+      ]);
+      expect(inspected.isAssetPatch, isTrue);
+      expect(inspected.patchEntries.length, 1);
+      expect(inspected.patchEntries.first.normalizedRelPath, 'i18n/zh.json');
+
+      // 2. 同 UniqueID 覆盖式汉化包（外层文件夹名与原 MOD 不同，带 manifest.json + i18n/zh.json）
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_overlay_');
+      try {
+        final modsDir = Directory(p.join(tmpDir.path, 'Mods'));
+        final origDir = Directory(p.join(modsDir.path, '[CP] OriginalMod'));
+        await Directory(p.join(origDir.path, 'i18n')).create(recursive: true);
+        await File(p.join(origDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"Original Mod","UniqueID":"Author.OriginalMod","Version":"1.0.0"}',
+        );
+        await File(p.join(origDir.path, 'i18n', 'default.json')).writeAsString(
+          '{"greeting":"Hello farmer!"}',
+        );
+
+        final stagingDir = Directory(p.join(tmpDir.path, 'staging'));
+        final pkgDir = Directory(p.join(stagingDir.path, 'OriginalMod_CN_Patch'));
+        await Directory(p.join(pkgDir.path, 'i18n')).create(recursive: true);
+        await File(p.join(pkgDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"Original Mod","UniqueID":"Author.OriginalMod","Version":"1.0.0"}',
+        );
+        await File(p.join(pkgDir.path, 'i18n', 'zh.json')).writeAsString(
+          '{"greeting":"你好农夫！欢迎来到星露谷！"}',
+        );
+
+        final pkgs = await AssetPatchService.inspectStagingModPackages(stagingDir);
+        expect(pkgs.length, 1);
+        expect(pkgs.first.uniqueId, 'Author.OriginalMod');
+        expect(pkgs.first.hasChineseFiles, isTrue);
+
+        final written = await AssetPatchService.mergeModPackageIntoExisting(
+          modsDir: modsDir.path,
+          stagingDir: stagingDir,
+          pkg: pkgs.first,
+          targetModFolder: '[CP] OriginalMod',
+        );
+        expect(written, 2);
+
+        // 合并后探测原 MOD 目录：立刻变为自带中文，不再报缺汉化！
+        final probeAfter = await ModLocalizationService.probeLocalDirectory(origDir);
+        expect(probeAfter.hasChineseI18n, isTrue);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('大文件末尾中文双头抽样、HasMod 独立汉化包绑定与 en-US 源语言识别测试', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_i18n_deep_');
+      try {
+        // 1. 大 content.json：前 75KB 全是英文 ConfigSchema，末尾才有中文 -> 双头抽样必须准确检出中文
+        final bigModDir = Directory(p.join(tmpDir.path, 'BigConfigMod'));
+        await bigModDir.create(recursive: true);
+        final filler = List.filled(2500, '"Opt": { "AllowValues": "true, false" },').join('\n');
+        await File(p.join(bigModDir.path, 'content.json')).writeAsString(
+          '{\n  "ConfigSchema": {\n$filler\n  },\n  "Changes": [{ "Entries": { "DisplayName": "星露谷梦幻农场扩展" } }]\n}',
+        );
+        final bigProbe = await ModLocalizationService.probeLocalDirectory(bigModDir);
+        expect(bigProbe.contentHasChinese, isTrue);
+
+        // 2. 纯中文独立汉化包未写 Dependencies，只在 content.json 写了 "HasMod": "Dev.TargetQuest"
+        final cnHasModDir = Directory(p.join(tmpDir.path, '星露谷任务扩展汉化'));
+        await cnHasModDir.create(recursive: true);
+        await File(p.join(cnHasModDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"星露谷任务扩展汉化","UniqueID":"Trans.QuestCN","Version":"1.0.0","ContentPackFor":{"UniqueID":"Pathoschild.ContentPatcher"}}',
+        );
+        await File(p.join(cnHasModDir.path, 'content.json')).writeAsString(
+          '{"Changes":[{"Action":"EditData","Target":"Strings/UI","When":{"HasMod":"Dev.TargetQuest"},"Entries":{"a":"任务列表中文版"}}]}',
+        );
+        final cnProbe = await ModLocalizationService.probeLocalDirectory(cnHasModDir);
+        expect(cnProbe.dependencyUniqueIds, contains('Dev.TargetQuest'));
+
+        final audit = ModLocalizationService.auditInstalledMods([
+          (
+            key: 'TargetQuest',
+            name: 'Target Quest',
+            folderName: 'TargetQuest',
+            nexusId: 0,
+            enabled: true,
+            uniqueId: 'Dev.TargetQuest',
+            probe: const LocalModI18nProbe(
+              hasI18nFolder: true,
+              hasChineseI18n: false,
+              i18nLanguages: ['default'],
+            ),
+          ),
+          (
+            key: '星露谷任务扩展汉化',
+            name: '星露谷任务扩展汉化',
+            folderName: '星露谷任务扩展汉化',
+            nexusId: 0,
+            enabled: true,
+            uniqueId: 'Trans.QuestCN',
+            probe: cnProbe,
+          ),
+        ]);
+        expect(
+          audit['TargetQuest']?.status,
+          LocalChineseStatus.installedTranslationPack,
+        );
+
+        // 3. i18n/en-US.json 也能被正确识别为可机翻源文件
+        final enUsDir = Directory(p.join(tmpDir.path, 'EnUsMod'));
+        await Directory(p.join(enUsDir.path, 'i18n')).create(recursive: true);
+        await File(p.join(enUsDir.path, 'i18n', 'en-US.json')).writeAsString(
+          '{"title":"Super Farm"}',
+        );
+        final enUsProbe = await ModLocalizationService.probeLocalDirectory(enUsDir);
+        expect(enUsProbe.i18nDefaultRelPath, 'i18n/en-US.json');
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
     });
   });
 }

@@ -107,12 +107,11 @@ class StardewNwApp extends StatelessWidget {
               : ThemeMode.light,
           builder: (context, child) {
             final mq = MediaQuery.of(context);
-            final isPhone = mq.size.width < 600;
             return MediaQuery(
               data: mq.copyWith(
-                textScaler: isPhone
-                    ? const TextScaler.linear(0.90)
-                    : mq.textScaler,
+                textScaler: settingsService.settings.resolveTextScaler(
+                  mq.textScaler,
+                ),
               ),
               child: child ?? const SizedBox.shrink(),
             );

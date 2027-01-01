@@ -92,6 +92,30 @@ class PatchTargetCandidate {
   final Map<String, List<String>> ambiguousChoices;
 }
 
+/// 暂存目录内解析出的单个标准 SMAPI 子包信息（用于检测同 UniqueID 的覆盖汉化/更新包）
+class StagingModPackage {
+  const StagingModPackage({
+    required this.modRootRelPath,
+    required this.folderName,
+    required this.modName,
+    required this.uniqueId,
+    required this.version,
+    required this.fileRelPaths,
+    required this.hasChineseFiles,
+  });
+
+  /// 相对 stagingDir 的子目录路径（根目录本身时为空字符串）
+  final String modRootRelPath;
+  final String folderName;
+  final String modName;
+  final String uniqueId;
+  final String version;
+
+  /// 该子包内部全部文件相对 modRoot 的相对路径（例如 `manifest.json`, `i18n/zh.json`）
+  final List<String> fileRelPaths;
+  final bool hasChineseFiles;
+}
+
 /// 纯资源覆盖补丁（无 manifest.json，如单张替换立绘/去纹身图/贴图补丁）智能识别与一键覆写服务
 class AssetPatchService {
   static const Set<String> _ignoredFileNames = {
@@ -100,7 +124,31 @@ class AssetPatchService {
     'desktop.ini',
     'readme.txt',
     'readme.md',
+    'license.txt',
+    'license.md',
+    'changelog.txt',
+    'changelog.md',
   };
+
+  /// 非游戏资源的常见说明文档、网页快捷方式、预览图（不干扰纯补丁检测与剥壳）
+  static const Set<String> _ignoredPreviewAndDocExtensions = {
+    '.md',
+    '.url',
+    '.lnk',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.gif',
+    '.bmp',
+    '.pdf',
+    '.doc',
+    '.docx',
+  };
+
+  static final RegExp _ignoredDocTxtReg = RegExp(
+    r'(readme|说明|必看|教程|安装|注意事项|credit|license|changelog|notice|info)',
+    caseSensitive: false,
+  );
 
   static const Set<String> _resourceExtensions = {
     '.png',
@@ -108,10 +156,16 @@ class AssetPatchService {
     '.json',
     '.tmx',
     '.tbin',
+    '.tsx',
     '.wav',
     '.ogg',
     '.xwb',
     '.xsb',
+    '.yaml',
+    '.yml',
+    '.xml',
+    '.csv',
+    '.fnt',
   };
 
   static const Set<String> _meaningfulAssetDirs = {
@@ -389,6 +443,9 @@ class AssetPatchService {
       }
       final base = p.posix.basename(clean).toLowerCase();
       if (base.isEmpty || _ignoredFileNames.contains(base)) continue;
+      final baseExt = p.posix.extension(base);
+      if (_ignoredPreviewAndDocExtensions.contains(baseExt)) continue;
+      if (baseExt == '.txt' && _ignoredDocTxtReg.hasMatch(base)) continue;
 
       // 只要任意层级存在 manifest.json，即属于标准 SMAPI 模组包
       if (base == 'manifest.json') {
@@ -419,29 +476,29 @@ class AssetPatchService {
       );
     }
 
-    // 检查是否全部文件都在同一个外层包裹文件夹下（且该外层名不是 assets/portraits 等真实资源子目录）
-    String? commonWrapperDir;
-    final firstParts = validFiles.first.clean.split('/');
-    if (firstParts.length >= 2) {
+    // 剥离多层无效外层包裹外壳（例如 `汉化包/原MOD目录/i18n/zh.json` 剥离到 `i18n/zh.json`）
+    var strippedPaths = validFiles.map((f) => f.clean).toList();
+    for (int round = 0; round < 3; round++) {
+      final firstParts = strippedPaths.first.split('/');
+      if (firstParts.length < 2) break;
       final candidateDir = firstParts.first;
-      final allUnderSame = validFiles.every(
-        (f) => f.clean.startsWith('$candidateDir/'),
-      );
-      if (allUnderSame &&
-          !_meaningfulAssetDirs.contains(candidateDir.toLowerCase())) {
-        commonWrapperDir = candidateDir;
-      }
+      if (_meaningfulAssetDirs.contains(candidateDir.toLowerCase())) break;
+      final allUnderSame =
+          strippedPaths.every((path) => path.startsWith('$candidateDir/'));
+      if (!allUnderSame) break;
+      strippedPaths = strippedPaths
+          .map((path) => path.substring(candidateDir.length + 1))
+          .toList();
     }
 
     final patchEntries = <PatchZipEntry>[];
-    for (final f in validFiles) {
-      final base = p.posix.basename(f.clean);
+    for (int i = 0; i < validFiles.length; i++) {
+      final f = validFiles[i];
+      final rel = strippedPaths[i];
+      final base = p.posix.basename(rel);
       final ext = p.posix.extension(base).toLowerCase();
       if (!_resourceExtensions.contains(ext)) continue;
 
-      final rel = commonWrapperDir != null
-          ? f.clean.substring(commonWrapperDir.length + 1)
-          : f.clean;
       patchEntries.add(
         PatchZipEntry(
           rawEntryPath: f.raw,
@@ -456,6 +513,102 @@ class AssetPatchService {
       isAssetPatch: patchEntries.isNotEmpty,
       hasManifest: false,
       patchEntries: patchEntries,
+    );
+  }
+
+  /// 扫描暂存目录中所有包含 `manifest.json` 的子 MOD 包（供同 UniqueID 覆写式汉化/覆盖更新检测）
+  static Future<List<StagingModPackage>> inspectStagingModPackages(
+    Directory stagingDir,
+  ) async {
+    if (!await stagingDir.exists()) return const [];
+    final packages = <StagingModPackage>[];
+    final canonicalStaging = p.canonicalize(stagingDir.path);
+
+    Future<void> findRoots(Directory dir, int depth) async {
+      if (depth > 5) return;
+      final manifestFile = File(p.join(dir.path, 'manifest.json'));
+      if (await manifestFile.exists()) {
+        final parsed = await _tryParseManifest(manifestFile);
+        final uid = (parsed?['UniqueID'] ?? '').toString().trim();
+        final modName = (parsed?['Name'] ?? '').toString().trim();
+        final version = (parsed?['Version'] ?? '').toString().trim();
+        final relPaths = <String>[];
+        bool hasZh = false;
+
+        await for (final entity
+            in dir.list(recursive: true, followLinks: false)) {
+          if (entity is! File) continue;
+          final rel =
+              p.relative(entity.path, from: dir.path).replaceAll('\\', '/');
+          final lower = rel.toLowerCase();
+          if (lower.startsWith('__macosx/') || lower.contains('/__macosx/')) {
+            continue;
+          }
+          final baseLower = p.posix.basename(lower);
+          if (_ignoredFileNames.contains(baseLower)) continue;
+          relPaths.add(rel);
+          if (_isZhI18nFileName(baseLower)) {
+            hasZh = true;
+          }
+        }
+
+        final isRoot = p.canonicalize(dir.path) == canonicalStaging;
+        final rootRel = isRoot
+            ? ''
+            : p.relative(dir.path, from: stagingDir.path).replaceAll('\\', '/');
+        packages.add(
+          StagingModPackage(
+            modRootRelPath: rootRel,
+            folderName: isRoot ? '' : p.basename(dir.path),
+            modName: modName.isNotEmpty
+                ? modName
+                : (isRoot ? '' : p.basename(dir.path)),
+            uniqueId: uid,
+            version: version,
+            fileRelPaths: relPaths,
+            hasChineseFiles: hasZh,
+          ),
+        );
+        return;
+      }
+      await for (final child in dir.list(followLinks: false)) {
+        if (child is Directory) {
+          final lower = p.basename(child.path).toLowerCase();
+          if (lower == '__macosx' || lower.startsWith('.')) continue;
+          await findRoots(child, depth + 1);
+        }
+      }
+    }
+
+    await findRoots(stagingDir, 0);
+    return packages;
+  }
+
+  /// 将暂存目录中的同 UniqueID 覆盖包/汉化包合并覆写进目标已安装 MOD 文件夹（双端通用，绝不产生重复 UniqueID 冲突）
+  static Future<int> mergeModPackageIntoExisting({
+    required String modsDir,
+    required Directory stagingDir,
+    required StagingModPackage pkg,
+    required String targetModFolder,
+    bool useAndroidShizuku = false,
+  }) async {
+    final mappings = pkg.fileRelPaths.map((rel) {
+      final zipEntry =
+          pkg.modRootRelPath.isEmpty ? rel : '${pkg.modRootRelPath}/$rel';
+      return PatchFileMapping(
+        zipEntryPath: zipEntry,
+        fileName: p.posix.basename(rel),
+        targetRelPath: rel,
+        exactSubpathMatch: true,
+      );
+    }).toList();
+
+    return applyPatchFromStagingDir(
+      modsDir: modsDir,
+      stagingDir: stagingDir,
+      targetModFolder: targetModFolder,
+      mappings: mappings,
+      useAndroidShizuku: useAndroidShizuku,
     );
   }
 
@@ -821,7 +974,7 @@ class AssetPatchService {
     required List<String> matchedPaths,
     required void Function(Map<String, dynamic>) onManifest,
   }) async {
-    if (depth > 6) return;
+    if (depth > 8) return;
     try {
       await for (final item in current.list(followLinks: false)) {
         if (item is Directory) {
@@ -881,7 +1034,15 @@ class AssetPatchService {
         lowerBaseName == 'zh-tw.json' ||
         lowerBaseName == 'zh_tw.json' ||
         lowerBaseName == 'zh-hk.json' ||
-        lowerBaseName == 'zh_hk.json';
+        lowerBaseName == 'zh_hk.json' ||
+        lowerBaseName == 'zh-hans.json' ||
+        lowerBaseName == 'zh_hans.json' ||
+        lowerBaseName == 'zh-hant.json' ||
+        lowerBaseName == 'zh_hant.json' ||
+        lowerBaseName == 'cn.json' ||
+        lowerBaseName == 'chs.json' ||
+        lowerBaseName == 'cht.json' ||
+        lowerBaseName == 'chinese.json';
   }
 
   static Set<String> _extractKeywords(String raw) {

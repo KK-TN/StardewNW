@@ -489,6 +489,121 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                             onChanged: (v) => widget.settingsService
                                 .updateSettings(s.copyWith(darkMode: v)),
                           ),
+                          const Divider(height: 14),
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('跟随系统默认字体大小'),
+                            subtitle: Text(
+                              s.followSystemFont
+                                  ? '当前已同步手机/电脑系统默认字号'
+                                  : '已关闭，当前使用自定义缩放 ${(s.fontScale * 100).round()}%',
+                            ),
+                            value: s.followSystemFont,
+                            onChanged: (v) => widget.settingsService
+                                .updateSettings(s.copyWith(followSystemFont: v)),
+                          ),
+                          if (!s.followSystemFont) ...[
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4, bottom: 2),
+                              child: Row(
+                                children: [
+                                  Text(
+                                    '手动调节字体大小',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: theme.colorScheme.primaryContainer
+                                          .withValues(alpha: 0.7),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${(s.fontScale * 100).round()}%',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: theme
+                                            .colorScheme.onPrimaryContainer,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Row(
+                              children: [
+                                const Text('小', style: TextStyle(fontSize: 11)),
+                                Expanded(
+                                  child: Slider(
+                                    value: s.fontScale.clamp(0.80, 1.30),
+                                    min: 0.80,
+                                    max: 1.30,
+                                    divisions: 10,
+                                    label: '${(s.fontScale * 100).round()}%',
+                                    onChanged: (val) {
+                                      final rounded =
+                                          (val * 20).round() / 20.0;
+                                      widget.settingsService.updateSettings(
+                                        s.copyWith(fontScale: rounded),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                const Text('大', style: TextStyle(fontSize: 15)),
+                              ],
+                            ),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final preset in const [
+                                  (label: '偏小 85%', val: 0.85),
+                                  (label: '紧凑 90%', val: 0.90),
+                                  (label: '标准 100%', val: 1.00),
+                                  (label: '较大 115%', val: 1.15),
+                                ])
+                                  ChoiceChip(
+                                    label: Text(
+                                      preset.label,
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                    selected:
+                                        (s.fontScale - preset.val).abs() < 0.01,
+                                    onSelected: (_) => widget.settingsService
+                                        .updateSettings(
+                                      s.copyWith(fontScale: preset.val),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surfaceContainerHighest
+                                    .withValues(alpha: 0.5),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text(
+                                '字体预览：星露谷NW 模组广场与本地模组文字大小将实时同步生效。',
+                                style: TextStyle(fontSize: 13),
+                              ),
+                            ),
+                          ],
+                          const Divider(height: 14),
                           SwitchListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,

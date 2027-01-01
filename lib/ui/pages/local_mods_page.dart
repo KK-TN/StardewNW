@@ -249,13 +249,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  void _applyScannedMods(List<LocalInstalledMod> found) {
-    found.sort((a, b) {
-      if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
-      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-    });
-    final auditMap = ModLocalizationService.auditInstalledMods(
-      found
+  Map<String, LocalModAuditResult> _computeAuditResults(
+    List<LocalInstalledMod> list,
+  ) {
+    return ModLocalizationService.auditInstalledMods(
+      list
           .map(
             (m) => (
               key: m.folderName,
@@ -268,7 +266,16 @@ class _LocalModsPageState extends State<LocalModsPage> {
             ),
           )
           .toList(),
+      zhNamesByKey: _zhNames,
     );
+  }
+
+  void _applyScannedMods(List<LocalInstalledMod> found) {
+    found.sort((a, b) {
+      if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    final auditMap = _computeAuditResults(found);
     if (!mounted) return;
     setState(() {
       _mods = found;
@@ -294,7 +301,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
         }
       }
     }
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() {
+        _auditResults = _computeAuditResults(_mods);
+      });
+    }
 
     // 批量并发翻译尚未缓存的本地模组
     await Future.wait(
@@ -315,6 +326,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
         }
       }),
     );
+    // 中文译名齐备后二次精算本地汉化体检（方便用中文名交叉识别纯中文独立汉化包）
+    if (mounted && _mods.isNotEmpty) {
+      setState(() {
+        _auditResults = _computeAuditResults(_mods);
+      });
+    }
   }
 
   /// 从 manifest.json 的 UpdateKeys 中提取精确的 Nexus Mod 编号（如 ["Nexus:239"] -> 239）
