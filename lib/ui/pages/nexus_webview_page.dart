@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import '../../main.dart';
+import '../../models/mod_models.dart';
 import '../../services/app_log_service.dart';
 
 /// 内置 N 网网页运行模式
@@ -52,8 +53,11 @@ class _AndroidSilentNexusSession {
   static Timer? _idleTimer;
   static int _reqSeq = 0;
   static Completer<NexusWebViewResult>? _pendingCompleter;
+  static Completer<ModEndorseResult>? _pendingEndorseCompleter;
+  static bool _pendingEndorseTarget = true;
   static int? _pendingReqId;
-  static int? _pendingFileId;
+  static Future<void> Function(WebViewController ctrl, bool allowDefer)?
+      _pendingDispatcher;
   static bool _probeSentForCurrentLoad = false;
   static Future<void> _serialLock = Future.value();
 
@@ -64,7 +68,7 @@ class _AndroidSilentNexusSession {
     _originReady = false;
     _probeSentForCurrentLoad = false;
     _pendingReqId = null;
-    _pendingFileId = null;
+    _pendingDispatcher = null;
     try {
       _entry?.remove();
     } catch (_) {}
@@ -81,11 +85,26 @@ class _AndroidSilentNexusSession {
     final c = _pendingCompleter;
     _pendingCompleter = null;
     _pendingReqId = null;
-    _pendingFileId = null;
+    _pendingDispatcher = null;
     if (c != null && !c.isCompleted) {
       c.complete(res);
     }
   }
+
+  static void _completePendingEndorse(ModEndorseResult res) {
+    final c = _pendingEndorseCompleter;
+    _pendingEndorseCompleter = null;
+    _pendingReqId = null;
+    _pendingDispatcher = null;
+    if (c != null && !c.isCompleted) {
+      c.complete(res);
+    }
+  }
+
+  static bool get _hasActivePending =>
+      (_pendingCompleter != null && !_pendingCompleter!.isCompleted) ||
+      (_pendingEndorseCompleter != null &&
+          !_pendingEndorseCompleter!.isCompleted);
 
   static Future<NexusWebViewResult> fetchDownloadUrl({
     required BuildContext context,
@@ -114,6 +133,216 @@ class _AndroidSilentNexusSession {
     return resultCompleter.future;
   }
 
+  /// 复用保活同源 WebView 直接同步点赞 / 取消赞到原 N 网作者 MOD（免 API Key）
+  static Future<ModEndorseResult> endorseMod({
+    required BuildContext context,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    Duration coldTimeout = const Duration(seconds: 16),
+    Duration warmTimeout = const Duration(seconds: 10),
+  }) {
+    final fallbackOverlay = Overlay.maybeOf(context);
+    final resultCompleter = Completer<ModEndorseResult>();
+    _serialLock = _serialLock.catchError((_) {}).then((_) async {
+      try {
+        final res = await _runSingleEndorse(
+          fallbackOverlay: fallbackOverlay,
+          modId: modId,
+          modUid: modUid,
+          endorse: endorse,
+          coldTimeout: coldTimeout,
+          warmTimeout: warmTimeout,
+        );
+        resultCompleter.complete(res);
+      } catch (e) {
+        resultCompleter.complete(
+          ModEndorseResult.fromRawError(
+            e.toString(),
+            targetEndorse: endorse,
+          ),
+        );
+      }
+    });
+    return resultCompleter.future;
+  }
+
+  /// 统一创建并挂载 1x1 隐藏同源 WebView（同时服务静默下载与同步点赞）
+  static Future<void> _mountColdSession(OverlayState overlay) async {
+    _probeSentForCurrentLoad = false;
+
+    final ctrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..addJavaScriptChannel(
+        'StardewBridge',
+        onMessageReceived: (msg) {
+          try {
+            final data = jsonDecode(msg.message);
+            if (data is Map<String, dynamic>) {
+              final respReqId = int.tryParse(
+                data['reqId']?.toString() ?? '',
+              );
+              if (respReqId != null &&
+                  _pendingReqId != null &&
+                  respReqId != _pendingReqId) {
+                return;
+              }
+              if (data['defer'] == true) {
+                // 提前探测时页面尚未就绪，等待 onPageFinished 兜底
+                _probeSentForCurrentLoad = false;
+                return;
+              }
+
+              // 1. 若当前挂起的是「同步点赞」任务
+              if (_pendingEndorseCompleter != null &&
+                  !_pendingEndorseCompleter!.isCompleted) {
+                final target = _pendingEndorseTarget;
+                if (data['endorseOk'] == true) {
+                  _originReady = true;
+                  _bumpIdleTimer();
+                  _completePendingEndorse(
+                    ModEndorseResult(
+                      success: true,
+                      endorsed: target,
+                      message: target
+                          ? '已点赞并同步至 N 网原作者！感谢支持作者创作 👍'
+                          : '已取消对该 MOD 的点赞。',
+                    ),
+                  );
+                  return;
+                }
+                final err = data['error']?.toString() ?? 'unknown';
+                AppLogService.instance.warn(
+                  'SilentEndorse',
+                  'Android 同步点赞未成功（reason=$err, target=$target）',
+                );
+                if (err == 'cf_challenge' ||
+                    err == 'not_logged_in' ||
+                    err == 'http_401' ||
+                    err == 'http_403') {
+                  reset();
+                } else {
+                  _originReady = true;
+                  _bumpIdleTimer();
+                }
+                _completePendingEndorse(
+                  ModEndorseResult.fromRawError(err, targetEndorse: target),
+                );
+                return;
+              }
+
+              // 2. 否则为「静默取下载直链」任务
+              final url = data['url']?.toString() ?? '';
+              if (url.startsWith('http')) {
+                _originReady = true;
+                _bumpIdleTimer();
+                _completePending(
+                  NexusWebViewResult(
+                    interceptedDownloadUrl: url,
+                    cookieHeader: data['cookie']?.toString(),
+                    userAgent: data['ua']?.toString(),
+                  ),
+                );
+                return;
+              }
+              final err = data['error']?.toString() ?? 'unknown';
+              AppLogService.instance.warn(
+                'SilentDownload',
+                'Android 静默取直链未命中（reason=$err）',
+              );
+              if (err == 'cf_challenge' ||
+                  err == 'not_logged_in' ||
+                  err == 'http_401' ||
+                  err == 'http_403') {
+                reset();
+              } else {
+                _originReady = true;
+                _bumpIdleTimer();
+              }
+              _completePending(NexusWebViewResult(failureReason: err));
+              return;
+            }
+          } catch (_) {}
+          if (_pendingEndorseCompleter != null &&
+              !_pendingEndorseCompleter!.isCompleted) {
+            _completePendingEndorse(
+              ModEndorseResult.fromRawError(
+                'parse_error',
+                targetEndorse: _pendingEndorseTarget,
+              ),
+            );
+          } else {
+            _completePending(
+              const NexusWebViewResult(failureReason: 'parse_error'),
+            );
+          }
+        },
+      );
+
+    ctrl.setNavigationDelegate(
+      NavigationDelegate(
+        onProgress: (progress) async {
+          // 进度达到 65% 即提前尝试同源探测，不等第三方广告图片拖慢加载
+          if (progress < 65 ||
+              _probeSentForCurrentLoad ||
+              !_hasActivePending ||
+              _pendingDispatcher == null) {
+            return;
+          }
+          _probeSentForCurrentLoad = true;
+          await _pendingDispatcher!(ctrl, true);
+        },
+        onPageFinished: (url) async {
+          if (!_hasActivePending) return;
+          final lower = url.toLowerCase();
+          if (lower.contains('/auth/sign_in') || lower.contains('/login')) {
+            reset();
+            if (_pendingEndorseCompleter != null &&
+                !_pendingEndorseCompleter!.isCompleted) {
+              _completePendingEndorse(
+                ModEndorseResult.fromRawError(
+                  'not_logged_in',
+                  targetEndorse: _pendingEndorseTarget,
+                ),
+              );
+            } else {
+              _completePending(
+                const NexusWebViewResult(failureReason: 'not_logged_in'),
+              );
+            }
+            return;
+          }
+          if (!lower.contains('nexusmods.com')) return;
+          if (_probeSentForCurrentLoad || _pendingDispatcher == null) return;
+          _probeSentForCurrentLoad = true;
+          await _pendingDispatcher!(ctrl, false);
+        },
+        onWebResourceError: (_) {
+          // 忽略第三方广告或非主资源的错误，等待主文档就绪或超时
+        },
+      ),
+    );
+
+    final entry = OverlayEntry(
+      builder: (_) => Positioned(
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        child: IgnorePointer(
+          child: Opacity(
+            opacity: 0.01,
+            child: WebViewWidget(controller: ctrl),
+          ),
+        ),
+      ),
+    );
+    _controller = ctrl;
+    _entry = entry;
+    overlay.insert(entry);
+    await ctrl.loadRequest(Uri.parse(_lightweightOriginUrl));
+  }
+
   static Future<NexusWebViewResult> _runSingleFetch({
     required OverlayState? fallbackOverlay,
     required int fileId,
@@ -127,9 +356,8 @@ class _AndroidSilentNexusSession {
 
     final reqId = ++_reqSeq;
     final completer = Completer<NexusWebViewResult>();
-    _pendingCompleter = completer;
-    _pendingReqId = reqId;
-    _pendingFileId = fileId;
+    Future<void> dispatcher(WebViewController c, bool allowDefer) =>
+        _dispatchFetchJs(c, reqId: reqId, fileId: fileId, allowDefer: allowDefer);
 
     final isWarm = _controller != null && _entry != null && _originReady;
     final effectiveTimeout = isWarm ? warmTimeout : coldTimeout;
@@ -148,140 +376,18 @@ class _AndroidSilentNexusSession {
     try {
       if (isWarm) {
         // 已热身同源会话：0 毫秒跳过网页加载，直接发起同源下载直链请求
+        _pendingCompleter = completer;
+        _pendingReqId = reqId;
+        _pendingDispatcher = dispatcher;
         _bumpIdleTimer();
-        await _dispatchFetchJs(_controller!, reqId: reqId, fileId: fileId);
+        await dispatcher(_controller!, false);
       } else {
         // 冷启动：挂载 1x1 隐藏同源 WebView 到根 Overlay 并加载极轻量同源页
         reset();
         _pendingCompleter = completer;
         _pendingReqId = reqId;
-        _pendingFileId = fileId;
-        _probeSentForCurrentLoad = false;
-
-        final ctrl = WebViewController()
-          ..setJavaScriptMode(JavaScriptMode.unrestricted)
-          ..addJavaScriptChannel(
-            'StardewBridge',
-            onMessageReceived: (msg) {
-              try {
-                final data = jsonDecode(msg.message);
-                if (data is Map<String, dynamic>) {
-                  final respReqId = int.tryParse(
-                    data['reqId']?.toString() ?? '',
-                  );
-                  if (respReqId != null &&
-                      _pendingReqId != null &&
-                      respReqId != _pendingReqId) {
-                    return;
-                  }
-                  if (data['defer'] == true) {
-                    // 提前探测时页面尚未就绪，等待 onPageFinished 兜底
-                    _probeSentForCurrentLoad = false;
-                    return;
-                  }
-                  final url = data['url']?.toString() ?? '';
-                  if (url.startsWith('http')) {
-                    _originReady = true;
-                    _bumpIdleTimer();
-                    _completePending(
-                      NexusWebViewResult(
-                        interceptedDownloadUrl: url,
-                        cookieHeader: data['cookie']?.toString(),
-                        userAgent: data['ua']?.toString(),
-                      ),
-                    );
-                    return;
-                  }
-                  final err = data['error']?.toString() ?? 'unknown';
-                  AppLogService.instance.warn(
-                    'SilentDownload',
-                    'Android 静默取直链未命中（reason=$err, warm=$isWarm, fileId=$fileId）',
-                  );
-                  if (err == 'cf_challenge' ||
-                      err == 'not_logged_in' ||
-                      err == 'http_401' ||
-                      err == 'http_403') {
-                    reset();
-                  } else {
-                    _originReady = true;
-                    _bumpIdleTimer();
-                  }
-                  _completePending(NexusWebViewResult(failureReason: err));
-                  return;
-                }
-              } catch (_) {}
-              _completePending(
-                const NexusWebViewResult(failureReason: 'parse_error'),
-              );
-            },
-          );
-
-        ctrl.setNavigationDelegate(
-          NavigationDelegate(
-            onProgress: (progress) async {
-              // 进度达到 65% 即提前尝试同源探测，不等第三方广告图片拖慢加载
-              if (progress < 65 ||
-                  _probeSentForCurrentLoad ||
-                  _pendingCompleter == null ||
-                  _pendingReqId == null ||
-                  _pendingFileId == null) {
-                return;
-              }
-              _probeSentForCurrentLoad = true;
-              await _dispatchFetchJs(
-                ctrl,
-                reqId: _pendingReqId!,
-                fileId: _pendingFileId!,
-                allowDefer: true,
-              );
-            },
-            onPageFinished: (url) async {
-              if (_pendingCompleter == null || _pendingCompleter!.isCompleted) {
-                return;
-              }
-              final lower = url.toLowerCase();
-              if (lower.contains('/auth/sign_in') ||
-                  lower.contains('/login')) {
-                reset();
-                _completePending(
-                  const NexusWebViewResult(failureReason: 'not_logged_in'),
-                );
-                return;
-              }
-              if (!lower.contains('nexusmods.com')) return;
-              if (_probeSentForCurrentLoad) return;
-              _probeSentForCurrentLoad = true;
-              await _dispatchFetchJs(
-                ctrl,
-                reqId: _pendingReqId!,
-                fileId: _pendingFileId!,
-                allowDefer: false,
-              );
-            },
-            onWebResourceError: (_) {
-              // 忽略第三方广告或非主资源的错误，等待主文档就绪或超时
-            },
-          ),
-        );
-
-        final entry = OverlayEntry(
-          builder: (_) => Positioned(
-            left: 0,
-            top: 0,
-            width: 1,
-            height: 1,
-            child: IgnorePointer(
-              child: Opacity(
-                opacity: 0.01,
-                child: WebViewWidget(controller: ctrl),
-              ),
-            ),
-          ),
-        );
-        _controller = ctrl;
-        _entry = entry;
-        overlay.insert(entry);
-        await ctrl.loadRequest(Uri.parse(_lightweightOriginUrl));
+        _pendingDispatcher = dispatcher;
+        await _mountColdSession(overlay);
       }
 
       final res = await completer.future;
@@ -304,6 +410,119 @@ class _AndroidSilentNexusSession {
       return NexusWebViewResult(failureReason: 'load_error:$e');
     } finally {
       timer.cancel();
+    }
+  }
+
+  static Future<ModEndorseResult> _runSingleEndorse({
+    required OverlayState? fallbackOverlay,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    required Duration coldTimeout,
+    required Duration warmTimeout,
+  }) async {
+    final overlay = rootNavigatorKey.currentState?.overlay ?? fallbackOverlay;
+    if (overlay == null) {
+      return ModEndorseResult.fromRawError('no_overlay', targetEndorse: endorse);
+    }
+
+    final reqId = ++_reqSeq;
+    final completer = Completer<ModEndorseResult>();
+    Future<void> dispatcher(WebViewController c, bool allowDefer) =>
+        _dispatchEndorseJs(
+          c,
+          reqId: reqId,
+          modId: modId,
+          modUid: modUid,
+          endorse: endorse,
+          allowDefer: allowDefer,
+        );
+
+    final isWarm = _controller != null && _entry != null && _originReady;
+    final effectiveTimeout = isWarm ? warmTimeout : coldTimeout;
+
+    final timer = Timer(effectiveTimeout, () {
+      AppLogService.instance.warn(
+        'SilentEndorse',
+        'Android 同步点赞超时（warm=$isWarm, ${effectiveTimeout.inSeconds}s, modId=$modId）',
+      );
+      if (!isWarm) {
+        reset();
+      }
+      _completePendingEndorse(
+        ModEndorseResult(
+          success: false,
+          endorsed: !endorse,
+          errorCode: 'timeout',
+          message: '同步点赞超时，请检查网络或代理后重试。',
+        ),
+      );
+    });
+
+    try {
+      if (isWarm) {
+        _pendingEndorseCompleter = completer;
+        _pendingEndorseTarget = endorse;
+        _pendingReqId = reqId;
+        _pendingDispatcher = dispatcher;
+        _bumpIdleTimer();
+        await dispatcher(_controller!, false);
+      } else {
+        reset();
+        _pendingEndorseCompleter = completer;
+        _pendingEndorseTarget = endorse;
+        _pendingReqId = reqId;
+        _pendingDispatcher = dispatcher;
+        await _mountColdSession(overlay);
+      }
+
+      final res = await completer.future;
+      if (isWarm && !res.success) {
+        final code = res.errorCode ?? '';
+        if (code == 'timeout' ||
+            code == 'cf_challenge' ||
+            code == 'not_logged_in') {
+          reset();
+        }
+      }
+      return res;
+    } catch (e) {
+      reset();
+      final errRes =
+          ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse);
+      _completePendingEndorse(errRes);
+      return errRes;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  static Future<void> _dispatchEndorseJs(
+    WebViewController ctrl, {
+    required int reqId,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    bool allowDefer = false,
+  }) async {
+    final js = NexusWebViewPage.buildEndorseJsScript(
+      reqId: reqId,
+      modId: modId,
+      modUid: modUid,
+      endorse: endorse,
+      allowDefer: allowDefer,
+      postMessageExpr: 'StardewBridge.postMessage(JSON.stringify(obj))',
+    );
+    try {
+      await ctrl.runJavaScript(js);
+    } catch (_) {
+      if (!allowDefer) {
+        _completePendingEndorse(
+          ModEndorseResult.fromRawError('js_error', targetEndorse: endorse),
+        );
+      } else {
+        _probeSentForCurrentLoad = false;
+      }
     }
   }
 
@@ -441,6 +660,192 @@ class NexusWebViewPage extends StatefulWidget {
       fileId: fileId,
       coldTimeout: timeout,
     );
+  }
+
+  /// 通过根 Overlay 复用 1x1 透明同源 WebView，在同源、同 TLS 指纹、同 Cookie 环境下直接同步点赞到 N 网
+  static Future<ModEndorseResult> trySilentEndorseMod({
+    required BuildContext context,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    Duration timeout = const Duration(seconds: 16),
+  }) async {
+    if (!isSupportedPlatform) {
+      return ModEndorseResult.fromRawError(
+        'unsupported',
+        targetEndorse: endorse,
+      );
+    }
+    return _AndroidSilentNexusSession.endorseMod(
+      context: context,
+      modId: modId,
+      modUid: modUid,
+      endorse: endorse,
+      coldTimeout: timeout,
+    );
+  }
+
+  /// 生成双端共享的同源 N 网点赞同步 JS 脚本：
+  /// 优先调用 Nexus Mods 官方 v2 GraphQL Mutation（经实测支持 nexusmods.com CORS + Cookie），
+  /// 若缺少 modUid 或非业务错误则自动兜底同源表单接口 `/Core/Libs/Common/Managers/Mods?Endorse`。
+  static String buildEndorseJsScript({
+    required int reqId,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    required String postMessageExpr,
+    bool allowDefer = false,
+  }) {
+    final safeUid = jsonEncode(modUid.trim());
+    final gqlMutation = endorse
+        ? 'mutation EndorseMod(\$uid: ID!) { createModEndorsement(modUid: \$uid) { success } }'
+        : 'mutation AbstainMod(\$uid: ID!) { abstainFromModEndorsement(modUid: \$uid) { success } }';
+    final safeMutation = jsonEncode(gqlMutation);
+    final gqlField =
+        endorse ? 'createModEndorsement' : 'abstainFromModEndorsement';
+    final positiveFlag = endorse ? 1 : 0;
+
+    return '''
+      (async function() {
+        const reqId = $reqId;
+        const modUid = $safeUid;
+        const wantEndorse = $endorse;
+        function reply(obj) {
+          try {
+            obj.reqId = reqId;
+            $postMessageExpr;
+          } catch (_) {}
+        }
+        try {
+          const host = (location.hostname || '').toLowerCase();
+          if (!host.includes('nexusmods.com')) {
+            if ($allowDefer) { reply({ defer: true }); return; }
+            reply({ endorseOk: false, error: 'wrong_origin' });
+            return;
+          }
+          const path = (location.pathname || '').toLowerCase();
+          if (path.includes('/auth/sign_in') || path.includes('/login')) {
+            reply({ endorseOk: false, error: 'not_logged_in' });
+            return;
+          }
+          const title = (document.title || '').toLowerCase();
+          const hasCf = title.includes('just a moment') ||
+              !!document.querySelector('iframe[src*="challenges.cloudflare.com"]') ||
+              !!document.querySelector('.cf-turnstile') ||
+              !!document.getElementById('challenge-running');
+          if (hasCf) {
+            reply({ endorseOk: false, error: 'cf_challenge' });
+            return;
+          }
+          if ($allowDefer && document.readyState === 'loading') {
+            reply({ defer: true });
+            return;
+          }
+
+          let gqlErrText = '';
+          // 通道 1：优先使用官方 v2 GraphQL Mutation（携带同源登录态 Cookie）
+          if (modUid && modUid.length > 0) {
+            try {
+              const gResp = await fetch('https://api.nexusmods.com/v2/graphql', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  query: $safeMutation,
+                  variables: { uid: modUid }
+                })
+              });
+              const gText = await gResp.text();
+              if (gResp.status === 401) {
+                reply({ endorseOk: false, error: 'not_logged_in' });
+                return;
+              }
+              let gJson = null;
+              try { gJson = JSON.parse(gText); } catch (_) {}
+              if (gJson && gJson.data && gJson.data.$gqlField && gJson.data.$gqlField.success === true) {
+                reply({ endorseOk: true });
+                return;
+              }
+              if (gJson && Array.isArray(gJson.errors) && gJson.errors.length > 0) {
+                const e0 = gJson.errors[0] || {};
+                const code = (e0.extensions && e0.extensions.code) ? String(e0.extensions.code) : '';
+                const msg = e0.message ? String(e0.message) : '';
+                gqlErrText = (code && msg && !msg.includes(code)) ? (code + ': ' + msg) : (msg || code);
+                const gl = gqlErrText.toLowerCase();
+                if ((wantEndorse && gl.includes('already endorsed')) ||
+                    (!wantEndorse && gl.includes('already abstained'))) {
+                  reply({ endorseOk: true });
+                  return;
+                }
+                if (gl.includes('not_downloaded') || gl.includes('download') ||
+                    gl.includes('too_soon') || gl.includes('15 minute') ||
+                    gl.includes('own_mod') || gl.includes('own file') ||
+                    gl.includes('unauthenticated') || gl.includes('logged in') ||
+                    gl.includes('sign in')) {
+                  reply({ endorseOk: false, error: gqlErrText });
+                  return;
+                }
+              }
+            } catch (ge) {
+              gqlErrText = String(ge);
+            }
+          }
+
+          // 通道 2：兜底传统同源接口 /Core/Libs/Common/Managers/Mods?Endorse
+          const resp = await fetch('/Core/Libs/Common/Managers/Mods?Endorse', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: 'game_id=1303&mod_id=$modId&positive=$positiveFlag'
+          });
+          const rawText = await resp.text();
+          if (!resp.ok) {
+            if (resp.status === 401) {
+              reply({ endorseOk: false, error: 'not_logged_in' });
+            } else if (resp.status === 403) {
+              const l = rawText.toLowerCase();
+              reply({ endorseOk: false, error: (l.includes('cloudflare') || l.includes('just a moment')) ? 'cf_challenge' : (gqlErrText || 'http_403') });
+            } else {
+              reply({ endorseOk: false, error: gqlErrText || ('http_' + resp.status) });
+            }
+            return;
+          }
+          let json = null;
+          try { json = JSON.parse(rawText); } catch (_) {}
+          if (json) {
+            const st = String(json.status || '').toLowerCase();
+            if (json.status === true || st === 'endorsed' || st === 'abstained' || st === 'ok' || st === 'success') {
+              reply({ endorseOk: true });
+              return;
+            }
+            const errMsg = String(json.message || json.error || '');
+            const el = errMsg.toLowerCase();
+            if ((wantEndorse && el.includes('already endorsed')) ||
+                (!wantEndorse && el.includes('already abstained'))) {
+              reply({ endorseOk: true });
+              return;
+            }
+            if (errMsg) {
+              reply({ endorseOk: false, error: errMsg });
+              return;
+            }
+          }
+          const lowerTxt = rawText.toLowerCase();
+          if (lowerTxt.includes('log in') || lowerTxt.includes('sign in') || lowerTxt.includes('logged in')) {
+            reply({ endorseOk: false, error: 'not_logged_in' });
+          } else if (lowerTxt.includes('cloudflare') || lowerTxt.includes('just a moment')) {
+            reply({ endorseOk: false, error: 'cf_challenge' });
+          } else {
+            reply({ endorseOk: false, error: gqlErrText || 'endorse_failed' });
+          }
+        } catch (e) {
+          reply({ endorseOk: false, error: String(e) });
+        }
+      })();
+    ''';
   }
 
   /// 判断一个 URL 是否是 N 网真实 MOD 压缩包下载直链

@@ -471,6 +471,7 @@ class NexusApiService {
       ) {
         nodes {
           modId
+          uid
           name
           summary
           description
@@ -483,6 +484,7 @@ class NexusApiService {
           updatedAt
           createdAt
           adultContent
+          viewerEndorsed
           modCategory {
             id
             name
@@ -523,6 +525,72 @@ class NexusApiService {
       return null;
     }
     return NexusMod.fromJson(nodes.first as Map<String, dynamic>);
+  }
+
+  /// 已绑定 API Key 时直接调用 Nexus Mods 官方 v1 REST 接口同步点赞 / 取消赞
+  Future<ModEndorseResult> endorseModWithApiKey({
+    required int modId,
+    required String version,
+    required bool endorse,
+  }) async {
+    final apiKey = _currentSettings.nexusApiKey.trim();
+    if (apiKey.isEmpty) {
+      return const ModEndorseResult(
+        success: false,
+        endorsed: false,
+        errorCode: 'no_api_key',
+        message: '未配置 API Key',
+      );
+    }
+    final action = endorse ? 'endorse' : 'abstain';
+    final url =
+        'https://api.nexusmods.com/v1/games/$stardewDomain/mods/$modId/$action.json';
+    try {
+      final resp = await _dio.post(
+        url,
+        data: version.trim().isNotEmpty
+            ? 'version=${Uri.encodeQueryComponent(version.trim())}'
+            : '',
+        options: Options(
+          contentType: Headers.formUrlEncodedContentType,
+          headers: {'apikey': apiKey},
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+      final data = resp.data;
+      final statusStr = (data is Map ? data['status'] : '').toString().toLowerCase();
+      final msgStr = (data is Map ? data['message'] : '').toString();
+      if (resp.statusCode != null && resp.statusCode! >= 200 && resp.statusCode! < 300) {
+        if (endorse && (statusStr == 'endorsed' || statusStr.isEmpty)) {
+          _queryCache.clear();
+          return const ModEndorseResult(
+            success: true,
+            endorsed: true,
+            message: '已点赞并同步至 N 网原作者！感谢支持作者创作 👍',
+          );
+        }
+        if (!endorse && (statusStr == 'abstained' || statusStr.isEmpty)) {
+          _queryCache.clear();
+          return const ModEndorseResult(
+            success: true,
+            endorsed: false,
+            message: '已取消对该 MOD 的点赞。',
+          );
+        }
+      }
+      return ModEndorseResult.fromRawError(
+        msgStr.isNotEmpty ? msgStr : statusStr,
+        targetEndorse: endorse,
+      );
+    } on DioException catch (e) {
+      final respData = e.response?.data;
+      final rawErr = respData is Map
+          ? (respData['message'] ?? respData['error'] ?? e.message ?? '').toString()
+          : (e.message ?? e.type.name);
+      return ModEndorseResult.fromRawError(rawErr, targetEndorse: endorse);
+    } catch (e) {
+      return ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse);
+    }
   }
 
   /// 获取指定 MOD 的所有可下载文件列表（自动过滤已删除/归档文件，主文件排前面）

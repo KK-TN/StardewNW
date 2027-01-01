@@ -50,6 +50,7 @@ class SettingsService extends ChangeNotifier {
   final Map<int, Map<String, dynamic>> _favorites = {};
   final List<DownloadedModRecord> _downloads = [];
   final List<Map<String, dynamic>> _history = [];
+  final Set<int> _endorsedModIds = {};
 
   /// 外部监听回调：账号数据变更时通知自动云同步服务（带防抖）
   VoidCallback? onAccountDataMutated;
@@ -71,6 +72,25 @@ class SettingsService extends ChangeNotifier {
   String _favKey(String bucket) => 'acct_${bucket}_favorites_v1';
   String _histKey(String bucket) => 'acct_${bucket}_history_v1';
   String _dlKey(String bucket) => 'acct_${bucket}_downloads_v1';
+  String _endorseKey(String bucket) => 'acct_${bucket}_endorsed_v1';
+
+  /// 检查当前登录账号是否已点赞指定 MOD
+  bool isEndorsed(int modId) => _endorsedModIds.contains(modId);
+
+  /// 记录并持久化当前账号对某 MOD 的点赞状态（按账号独立分仓）
+  Future<void> setEndorsed(int modId, bool endorsed) async {
+    if (modId <= 0) return;
+    if (endorsed) {
+      _endorsedModIds.add(modId);
+    } else {
+      _endorsedModIds.remove(modId);
+    }
+    await _prefs?.setString(
+      _endorseKey(_activeBucketKey),
+      jsonEncode(_endorsedModIds.toList()),
+    );
+    notifyListeners();
+  }
 
   /// 初始化并从本地磁盘加载全局设置与当前账号独立分仓数据
   Future<void> init({SharedPreferences? prefsOverride}) async {
@@ -155,6 +175,20 @@ class SettingsService extends ChangeNotifier {
     _favorites.clear();
     _history.clear();
     _downloads.clear();
+    _endorsedModIds.clear();
+
+    final endorseRaw = _prefs?.getString(_endorseKey(bucket));
+    if (endorseRaw != null && endorseRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(endorseRaw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            final id = int.tryParse(item.toString());
+            if (id != null && id > 0) _endorsedModIds.add(id);
+          }
+        }
+      } catch (_) {}
+    }
 
     final favRaw = _prefs?.getString(_favKey(bucket));
     if (favRaw != null && favRaw.isNotEmpty) {

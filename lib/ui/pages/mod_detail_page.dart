@@ -101,6 +101,10 @@ class _ModDetailPageState extends State<ModDetailPage> {
   bool _similarLoaded = false;
   String? _similarError;
 
+  // 同步 N 网作者 MOD 点赞（Endorse）状态与本地即时赞数偏移
+  bool _endorsing = false;
+  int _endorseCountDelta = 0;
+
   @override
   void initState() {
     super.initState();
@@ -310,8 +314,17 @@ class _ModDetailPageState extends State<ModDetailPage> {
         _rawBlocks = blocks;
         _descImages = images;
         _zhHighlights = rawHighlights;
+        _endorseCountDelta = 0;
         _loading = false;
       });
+
+      if (detail.viewerEndorsed != null &&
+          widget.settingsService.userProfile.isSignedIn) {
+        widget.settingsService.setEndorsed(
+          detail.modId,
+          detail.viewerEndorsed!,
+        );
+      }
 
       widget.settingsService.recordModVisit(detail);
 
@@ -2814,6 +2827,170 @@ class _ModDetailPageState extends State<ModDetailPage> {
     );
   }
 
+  /// 处理 MOD 名称右侧点赞按钮点击：登录后直接同步至原 N 网作者 MOD 的点赞
+  Future<void> _handleToggleEndorse(NexusMod mod) async {
+    if (_endorsing) return;
+    final user = widget.settingsService.userProfile;
+    final hasApiKey =
+        widget.settingsService.settings.nexusApiKey.trim().isNotEmpty;
+    if (!user.isSignedIn && !hasApiKey) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('请先在「我的」登录 N 网账号，登录后点赞将直接同步给原 N 网作者！'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+
+    final currentlyEndorsed = widget.settingsService.isEndorsed(mod.modId);
+    final targetEndorse = !currentlyEndorsed;
+    setState(() => _endorsing = true);
+
+    try {
+      // 如果是从列表刚点进来还未拿到 GraphQL uid，先尝试轻量补一次详情确保 uid 完整
+      var activeMod = mod;
+      if (!hasApiKey && activeMod.uid.isEmpty) {
+        try {
+          final fetched = await widget.apiService.fetchModDetail(mod.modId);
+          if (fetched != null) {
+            activeMod = fetched;
+            if (mounted) {
+              setState(() => _mod = fetched);
+            }
+          }
+        } catch (_) {}
+      }
+
+      late final ModEndorseResult res;
+      if (hasApiKey) {
+        res = await widget.apiService.endorseModWithApiKey(
+          modId: activeMod.modId,
+          version: activeMod.version,
+          endorse: targetEndorse,
+        );
+      } else if (NexusWebViewPage.isSupportedPlatform) {
+        if (!mounted) return;
+        res = await NexusWebViewPage.trySilentEndorseMod(
+          context: context,
+          modId: activeMod.modId,
+          modUid: activeMod.uid,
+          endorse: targetEndorse,
+        );
+      } else if (Platform.isWindows) {
+        if (!mounted) return;
+        res = await WindowsNexusWebViewPage.trySilentEndorseMod(
+          context: context,
+          modId: activeMod.modId,
+          modUid: activeMod.uid,
+          endorse: targetEndorse,
+        );
+      } else {
+        res = ModEndorseResult.fromRawError(
+          '当前平台暂不支持免密钥网页点赞，请在「我的」配置 N 网 API Key 后重试。',
+          targetEndorse: targetEndorse,
+        );
+      }
+
+      if (!mounted) return;
+      if (res.success) {
+        await widget.settingsService.setEndorsed(activeMod.modId, res.endorsed);
+        if (mounted) {
+          setState(() {
+            if (res.endorsed != currentlyEndorsed) {
+              _endorseCountDelta += res.endorsed ? 1 : -1;
+            }
+          });
+        }
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(res.message),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(res.message),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _endorsing = false);
+      }
+    }
+  }
+
+  /// MOD 名称右侧紧凑点赞按钮（同步至原 N 网作者 MOD）
+  Widget _buildEndorseButton(ThemeData theme, NexusMod mod) {
+    final isSignedIn = widget.settingsService.userProfile.isSignedIn ||
+        widget.settingsService.settings.nexusApiKey.trim().isNotEmpty;
+    final isEndorsed = widget.settingsService.isEndorsed(mod.modId);
+
+    final tooltip = !isSignedIn
+        ? '登录后点击可直接点赞并同步至 N 网原作者'
+        : (isEndorsed ? '已同步点赞至 N 网，点击可取消赞' : '点赞并同步至 N 网原作者');
+
+    final bgColor = isEndorsed
+        ? theme.colorScheme.primary
+        : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
+    final fgColor = isEndorsed
+        ? theme.colorScheme.onPrimary
+        : theme.colorScheme.primary;
+    final borderColor = isEndorsed
+        ? theme.colorScheme.primary
+        : theme.colorScheme.primary.withValues(alpha: 0.35);
+
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: bgColor,
+        shape: StadiumBorder(side: BorderSide(color: borderColor, width: 1)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _endorsing ? null : () => _handleToggleEndorse(mod),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_endorsing)
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: fgColor,
+                    ),
+                  )
+                else
+                  Icon(
+                    isEndorsed
+                        ? Icons.thumb_up_rounded
+                        : Icons.thumb_up_outlined,
+                    size: 13.5,
+                    color: fgColor,
+                  ),
+                const SizedBox(width: 4),
+                Text(
+                  _endorsing ? '同步中' : (isEndorsed ? '已赞' : '点赞'),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: fgColor,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHeaderCard(
     BuildContext context,
     NexusMod mod,
@@ -3099,23 +3276,37 @@ class _ModDetailPageState extends State<ModDetailPage> {
     final infoContent = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          hasZhTitle ? _zhTitle! : mod.name,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w800,
-            fontSize: isDesktopWide ? 17 : 15.5,
-          ),
-        ),
-        if (hasZhTitle) ...[
-          const SizedBox(height: 2),
-          Text(
-            mod.name,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-              fontSize: 11.5,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    hasZhTitle ? _zhTitle! : mod.name,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w800,
+                      fontSize: isDesktopWide ? 17 : 15.5,
+                    ),
+                  ),
+                  if (hasZhTitle) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      mod.name,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
-          ),
-        ],
+            const SizedBox(width: 8),
+            _buildEndorseButton(theme, mod),
+          ],
+        ),
         ?selfBanner,
         const SizedBox(height: 8),
         Wrap(
@@ -3166,7 +3357,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             _metaPill('作者: ${mod.author}'),
             if (mod.version.isNotEmpty) _metaPill('v${mod.version}'),
             _metaPill(
-              '👍 ${StardewTheme.formatCount(mod.endorsements)} · ⬇️ ${StardewTheme.formatCount(mod.downloads)}',
+              '👍 ${StardewTheme.formatCount((mod.endorsements + _endorseCountDelta).clamp(0, 1 << 30))} · ⬇️ ${StardewTheme.formatCount(mod.downloads)}',
             ),
             if (mod.updatedAt != null)
               Text(

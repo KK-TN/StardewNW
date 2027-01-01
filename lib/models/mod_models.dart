@@ -333,6 +333,84 @@ class ModFile {
   }
 }
 
+/// N 网点赞（Endorse）同步结果
+class ModEndorseResult {
+  const ModEndorseResult({
+    required this.success,
+    required this.endorsed,
+    required this.message,
+    this.errorCode,
+  });
+
+  final bool success;
+  final bool endorsed;
+  final String message;
+  final String? errorCode;
+
+  /// 将 N 网各端（REST v1 / GraphQL v2 / 网页接口）返回的英文错误统一映射为清晰中文提示
+  static ModEndorseResult fromRawError(String raw, {required bool targetEndorse}) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('not_logged_in') ||
+        lower.contains('unauthenticated') ||
+        lower.contains('must be logged in') ||
+        lower.contains('401') ||
+        lower.contains('sign in')) {
+      return ModEndorseResult(
+        success: false,
+        endorsed: !targetEndorse,
+        errorCode: 'not_logged_in',
+        message: 'N 网登录状态已失效，请先在「我的」重新登录 N 网账号后再点赞。',
+      );
+    }
+    if (lower.contains('too_soon') ||
+        lower.contains('15 minute') ||
+        lower.contains('wait 15')) {
+      return ModEndorseResult(
+        success: false,
+        endorsed: !targetEndorse,
+        errorCode: 'too_soon',
+        message: '按 N 网官方防刷规则，下载该 MOD 满 15 分钟后才能给作者点赞，稍后再来点吧！',
+      );
+    }
+    if (lower.contains('not_downloaded') ||
+        lower.contains('must download') ||
+        lower.contains('have not downloaded') ||
+        lower.contains("haven't downloaded") ||
+        lower.contains('download this mod')) {
+      return ModEndorseResult(
+        success: false,
+        endorsed: !targetEndorse,
+        errorCode: 'not_downloaded',
+        message: 'N 网官方规则要求先下载过该 MOD（并等待 15 分钟）才能同步点赞给作者。',
+      );
+    }
+    if (lower.contains('own_mod') ||
+        lower.contains('own file') ||
+        lower.contains('cannot endorse your own')) {
+      return ModEndorseResult(
+        success: false,
+        endorsed: !targetEndorse,
+        errorCode: 'own_mod',
+        message: '不能给自己发布的 MOD 点赞哦。',
+      );
+    }
+    if (lower.contains('cf_challenge')) {
+      return ModEndorseResult(
+        success: false,
+        endorsed: !targetEndorse,
+        errorCode: 'cf_challenge',
+        message: '当前节点触发了 N 网安全验证，请稍后重试或在右上角打开原页完成验证。',
+      );
+    }
+    return ModEndorseResult(
+      success: false,
+      endorsed: !targetEndorse,
+      errorCode: 'unknown',
+      message: raw.trim().isEmpty ? '同步点赞失败，请检查网络或代理后重试。' : '同步点赞失败：$raw',
+    );
+  }
+}
+
 /// Nexus Mods 星露谷 MOD 核心模型
 class NexusMod {
   const NexusMod({
@@ -352,6 +430,8 @@ class NexusMod {
     this.requirements = const [],
     this.tags = const [],
     this.requiringMods = const [],
+    this.uid = '',
+    this.viewerEndorsed,
   });
 
   final int modId;
@@ -374,6 +454,12 @@ class NexusMod {
 
   /// 依赖本 MOD 的衍生模组（即 N 网 "Mods requiring this file"，常含社区配套汉化包）
   final List<ModRequirement> requiringMods;
+
+  /// N 网全局唯一 modUid（供 GraphQL v2 点赞 Mutation 使用）
+  final String uid;
+
+  /// 当前登录用户是否已点赞该 MOD（若接口有返回）
+  final bool? viewerEndorsed;
 
   /// N 网原页面 URL
   String get nexusPageUrl => 'https://www.nexusmods.com/stardewvalley/mods/$modId';
@@ -424,6 +510,9 @@ class NexusMod {
           .whereType<Map<String, dynamic>>()
           .map(ModRequirement.fromJson)
           .toList(),
+      uid: (json['uid'] ?? '').toString(),
+      viewerEndorsed:
+          json['viewerEndorsed'] is bool ? json['viewerEndorsed'] as bool : null,
     );
   }
 }

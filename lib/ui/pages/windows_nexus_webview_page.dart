@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_windows/webview_windows.dart';
 import '../../main.dart';
+import '../../models/mod_models.dart';
 import '../../services/app_log_service.dart';
 import 'nexus_webview_page.dart';
 
@@ -60,8 +61,10 @@ class WindowsNexusWebViewPage extends StatefulWidget {
   static Timer? _silentIdleTimer;
   static int _silentReqSeq = 0;
   static Completer<NexusWebViewResult>? _silentCompleter;
+  static Completer<ModEndorseResult>? _silentEndorseCompleter;
+  static bool _silentEndorseTarget = true;
   static int? _silentReqId;
-  static int? _silentFileId;
+  static Future<void> Function(WebviewController ctrl)? _silentDispatcher;
   static String _silentLatestUrl = '';
   static bool _silentProbeDispatched = false;
   static Future<void> _silentLock = Future.value();
@@ -73,7 +76,7 @@ class WindowsNexusWebViewPage extends StatefulWidget {
     _silentOriginReady = false;
     _silentProbeDispatched = false;
     _silentReqId = null;
-    _silentFileId = null;
+    _silentDispatcher = null;
     _silentLatestUrl = '';
     for (final s in _silentSubs) {
       s.cancel();
@@ -99,11 +102,26 @@ class WindowsNexusWebViewPage extends StatefulWidget {
     final c = _silentCompleter;
     _silentCompleter = null;
     _silentReqId = null;
-    _silentFileId = null;
+    _silentDispatcher = null;
     if (c != null && !c.isCompleted) {
       c.complete(res);
     }
   }
+
+  static void _completeSilentEndorse(ModEndorseResult res) {
+    final c = _silentEndorseCompleter;
+    _silentEndorseCompleter = null;
+    _silentReqId = null;
+    _silentDispatcher = null;
+    if (c != null && !c.isCompleted) {
+      c.complete(res);
+    }
+  }
+
+  static bool get _hasSilentActivePending =>
+      (_silentCompleter != null && !_silentCompleter!.isCompleted) ||
+      (_silentEndorseCompleter != null &&
+          !_silentEndorseCompleter!.isCompleted);
 
   /// Windows 端无弹窗后台静默取直链（与 Android 端完全对称）：
   /// 通过根 Overlay 复用 1x1 隐藏 Edge WebView2（共享持久化登录 Cookie 与同 TLS 指纹），
@@ -138,6 +156,215 @@ class WindowsNexusWebViewPage extends StatefulWidget {
     return resultCompleter.future;
   }
 
+  /// Windows 端无弹窗直接同步点赞 / 取消赞至原 N 网作者 MOD（复用持久化 Edge WebView2 同源会话）
+  static Future<ModEndorseResult> trySilentEndorseMod({
+    required BuildContext context,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    Duration timeout = const Duration(seconds: 16),
+  }) async {
+    if (!Platform.isWindows) {
+      return ModEndorseResult.fromRawError(
+        'unsupported',
+        targetEndorse: endorse,
+      );
+    }
+    final fallbackOverlay = Overlay.maybeOf(context);
+    final resultCompleter = Completer<ModEndorseResult>();
+    _silentLock = _silentLock.catchError((_) {}).then((_) async {
+      try {
+        final res = await _runSingleSilentEndorse(
+          fallbackOverlay: fallbackOverlay,
+          modId: modId,
+          modUid: modUid,
+          endorse: endorse,
+          coldTimeout: timeout,
+          warmTimeout: const Duration(seconds: 10),
+        );
+        resultCompleter.complete(res);
+      } catch (e) {
+        resultCompleter.complete(
+          ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse),
+        );
+      }
+    });
+    return resultCompleter.future;
+  }
+
+  /// 统一挂载 Windows 1x1 隐藏同源 WebView2 会话（供下载与点赞共用）
+  static Future<void> _mountSilentColdSession(OverlayState overlay) async {
+    _silentProbeDispatched = false;
+    final ctrl = WebviewController();
+    await ctrl.initialize();
+    await ctrl.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
+
+    _silentSubs.add(
+      ctrl.url.listen((url) {
+        _silentLatestUrl = url;
+        if (_silentCompleter != null &&
+            !_silentCompleter!.isCompleted &&
+            NexusWebViewPage.isNexusDownloadUrl(url)) {
+          _completeSilentPending(
+            NexusWebViewResult(interceptedDownloadUrl: url),
+          );
+        }
+      }),
+    );
+
+    _silentSubs.add(
+      ctrl.webMessage.listen((raw) {
+        if (!_hasSilentActivePending) return;
+        try {
+          final map = raw is String ? jsonDecode(raw) : raw;
+          if (map is Map) {
+            final respReqId = int.tryParse((map['reqId'] ?? '').toString());
+            if (respReqId != null &&
+                _silentReqId != null &&
+                respReqId != _silentReqId) {
+              return;
+            }
+
+            // 1. 优先处理「同步点赞」回调
+            if (_silentEndorseCompleter != null &&
+                !_silentEndorseCompleter!.isCompleted) {
+              final target = _silentEndorseTarget;
+              if (map['endorseOk'] == true) {
+                _silentOriginReady = true;
+                _bumpSilentIdleTimer();
+                _completeSilentEndorse(
+                  ModEndorseResult(
+                    success: true,
+                    endorsed: target,
+                    message: target
+                        ? '已点赞并同步至 N 网原作者！感谢支持作者创作 👍'
+                        : '已取消对该 MOD 的点赞。',
+                  ),
+                );
+                return;
+              }
+              final err = (map['error'] ?? 'unknown').toString();
+              AppLogService.instance.warn(
+                'SilentEndorse',
+                'Windows 同步点赞未成功（reason=$err, target=$target）',
+              );
+              if (err == 'cf_challenge' ||
+                  err == 'not_logged_in' ||
+                  err == 'http_401' ||
+                  err == 'http_403') {
+                resetSilentSession();
+              } else {
+                _silentOriginReady = true;
+                _bumpSilentIdleTimer();
+              }
+              _completeSilentEndorse(
+                ModEndorseResult.fromRawError(err, targetEndorse: target),
+              );
+              return;
+            }
+
+            // 2. 处理「静默取下载直链」回调
+            final url = (map['url'] ?? '').toString();
+            if (url.startsWith('http')) {
+              _silentOriginReady = true;
+              _bumpSilentIdleTimer();
+              _completeSilentPending(
+                NexusWebViewResult(
+                  interceptedDownloadUrl: url,
+                  cookieHeader: (map['cookie'] ?? '').toString(),
+                  userAgent: (map['ua'] ?? '').toString(),
+                ),
+              );
+              return;
+            }
+            final err = (map['error'] ?? 'unknown').toString();
+            AppLogService.instance.warn(
+              'SilentDownload',
+              'Windows 静默取直链未命中（reason=$err）',
+            );
+            if (err == 'cf_challenge' ||
+                err == 'not_logged_in' ||
+                err == 'http_401' ||
+                err == 'http_403') {
+              resetSilentSession();
+            } else {
+              _silentOriginReady = true;
+              _bumpSilentIdleTimer();
+            }
+            _completeSilentPending(NexusWebViewResult(failureReason: err));
+            return;
+          }
+        } catch (_) {}
+        if (_silentEndorseCompleter != null &&
+            !_silentEndorseCompleter!.isCompleted) {
+          _completeSilentEndorse(
+            ModEndorseResult.fromRawError(
+              'parse_error',
+              targetEndorse: _silentEndorseTarget,
+            ),
+          );
+        } else {
+          _completeSilentPending(
+            const NexusWebViewResult(failureReason: 'parse_error'),
+          );
+        }
+      }),
+    );
+
+    _silentSubs.add(
+      ctrl.loadingState.listen((state) async {
+        if (!_hasSilentActivePending ||
+            state != LoadingState.navigationCompleted) {
+          return;
+        }
+        final lower = _silentLatestUrl.toLowerCase();
+        if (lower.contains('/auth/sign_in') || lower.contains('/login')) {
+          resetSilentSession();
+          if (_silentEndorseCompleter != null &&
+              !_silentEndorseCompleter!.isCompleted) {
+            _completeSilentEndorse(
+              ModEndorseResult.fromRawError(
+                'not_logged_in',
+                targetEndorse: _silentEndorseTarget,
+              ),
+            );
+          } else {
+            _completeSilentPending(
+              const NexusWebViewResult(failureReason: 'not_logged_in'),
+            );
+          }
+          return;
+        }
+        if (!lower.contains('nexusmods.com') ||
+            _silentProbeDispatched ||
+            _silentDispatcher == null) {
+          return;
+        }
+        _silentProbeDispatched = true;
+        await _silentDispatcher!(ctrl);
+      }),
+    );
+
+    final entry = OverlayEntry(
+      builder: (_) => Positioned(
+        left: -10,
+        top: -10,
+        width: 1,
+        height: 1,
+        child: IgnorePointer(
+          child: Opacity(
+            opacity: 0.01,
+            child: Webview(ctrl, width: 1, height: 1),
+          ),
+        ),
+      ),
+    );
+    _silentCtrl = ctrl;
+    _silentEntry = entry;
+    overlay.insert(entry);
+    await ctrl.loadUrl(_lightweightOriginUrl);
+  }
+
   static Future<NexusWebViewResult> _runSingleSilentFetch({
     required OverlayState? fallbackOverlay,
     required int fileId,
@@ -161,9 +388,8 @@ class WindowsNexusWebViewPage extends StatefulWidget {
 
     final reqId = ++_silentReqSeq;
     final completer = Completer<NexusWebViewResult>();
-    _silentCompleter = completer;
-    _silentReqId = reqId;
-    _silentFileId = fileId;
+    Future<void> dispatcher(WebviewController c) =>
+        _executeSilentFetchJs(c, reqId: reqId, fileId: fileId);
 
     final isWarm =
         _silentCtrl != null && _silentEntry != null && _silentOriginReady;
@@ -182,129 +408,17 @@ class WindowsNexusWebViewPage extends StatefulWidget {
 
     try {
       if (isWarm) {
+        _silentCompleter = completer;
+        _silentReqId = reqId;
+        _silentDispatcher = dispatcher;
         _bumpSilentIdleTimer();
-        await _executeSilentFetchJs(_silentCtrl!, reqId: reqId, fileId: fileId);
+        await dispatcher(_silentCtrl!);
       } else {
         resetSilentSession();
         _silentCompleter = completer;
         _silentReqId = reqId;
-        _silentFileId = fileId;
-        _silentProbeDispatched = false;
-
-        final ctrl = WebviewController();
-        await ctrl.initialize();
-        await ctrl.setPopupWindowPolicy(WebviewPopupWindowPolicy.deny);
-
-        _silentSubs.add(
-          ctrl.url.listen((url) {
-            _silentLatestUrl = url;
-            if (_silentCompleter != null &&
-                !_silentCompleter!.isCompleted &&
-                NexusWebViewPage.isNexusDownloadUrl(url)) {
-              _completeSilentPending(
-                NexusWebViewResult(interceptedDownloadUrl: url),
-              );
-            }
-          }),
-        );
-
-        _silentSubs.add(
-          ctrl.webMessage.listen((raw) {
-            if (_silentCompleter == null || _silentCompleter!.isCompleted) {
-              return;
-            }
-            try {
-              final map = raw is String ? jsonDecode(raw) : raw;
-              if (map is Map) {
-                final respReqId =
-                    int.tryParse((map['reqId'] ?? '').toString());
-                if (respReqId != null &&
-                    _silentReqId != null &&
-                    respReqId != _silentReqId) {
-                  return;
-                }
-                final url = (map['url'] ?? '').toString();
-                if (url.startsWith('http')) {
-                  _silentOriginReady = true;
-                  _bumpSilentIdleTimer();
-                  _completeSilentPending(
-                    NexusWebViewResult(
-                      interceptedDownloadUrl: url,
-                      cookieHeader: (map['cookie'] ?? '').toString(),
-                      userAgent: (map['ua'] ?? '').toString(),
-                    ),
-                  );
-                  return;
-                }
-                final err = (map['error'] ?? 'unknown').toString();
-                AppLogService.instance.warn(
-                  'SilentDownload',
-                  'Windows 静默取直链未命中（reason=$err, warm=$isWarm, fileId=$fileId）',
-                );
-                if (err == 'cf_challenge' ||
-                    err == 'not_logged_in' ||
-                    err == 'http_401' ||
-                    err == 'http_403') {
-                  resetSilentSession();
-                } else {
-                  _silentOriginReady = true;
-                  _bumpSilentIdleTimer();
-                }
-                _completeSilentPending(NexusWebViewResult(failureReason: err));
-                return;
-              }
-            } catch (_) {}
-            _completeSilentPending(
-              const NexusWebViewResult(failureReason: 'parse_error'),
-            );
-          }),
-        );
-
-        _silentSubs.add(
-          ctrl.loadingState.listen((state) async {
-            if (_silentCompleter == null ||
-                _silentCompleter!.isCompleted ||
-                state != LoadingState.navigationCompleted) {
-              return;
-            }
-            final lower = _silentLatestUrl.toLowerCase();
-            if (lower.contains('/auth/sign_in') || lower.contains('/login')) {
-              resetSilentSession();
-              _completeSilentPending(
-                const NexusWebViewResult(failureReason: 'not_logged_in'),
-              );
-              return;
-            }
-            if (!lower.contains('nexusmods.com') || _silentProbeDispatched) {
-              return;
-            }
-            _silentProbeDispatched = true;
-            await _executeSilentFetchJs(
-              ctrl,
-              reqId: _silentReqId!,
-              fileId: _silentFileId!,
-            );
-          }),
-        );
-
-        final entry = OverlayEntry(
-          builder: (_) => Positioned(
-            left: -10,
-            top: -10,
-            width: 1,
-            height: 1,
-            child: IgnorePointer(
-              child: Opacity(
-                opacity: 0.01,
-                child: Webview(ctrl, width: 1, height: 1),
-              ),
-            ),
-          ),
-        );
-        _silentCtrl = ctrl;
-        _silentEntry = entry;
-        overlay.insert(entry);
-        await ctrl.loadUrl(_lightweightOriginUrl);
+        _silentDispatcher = dispatcher;
+        await _mountSilentColdSession(overlay);
       }
 
       final result = await completer.future;
@@ -326,6 +440,125 @@ class WindowsNexusWebViewPage extends StatefulWidget {
       return NexusWebViewResult(failureReason: 'load_err:$e');
     } finally {
       timer.cancel();
+    }
+  }
+
+  static Future<ModEndorseResult> _runSingleSilentEndorse({
+    required OverlayState? fallbackOverlay,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+    required Duration coldTimeout,
+    required Duration warmTimeout,
+  }) async {
+    final overlay = rootNavigatorKey.currentState?.overlay ?? fallbackOverlay;
+    if (overlay == null) {
+      return ModEndorseResult.fromRawError('no_overlay', targetEndorse: endorse);
+    }
+
+    try {
+      final version = await WebviewController.getWebViewVersion();
+      if (version == null || version.isEmpty) {
+        return ModEndorseResult.fromRawError(
+          '当前系统缺少 Edge WebView2 运行时，请先安装或改用 API Key。',
+          targetEndorse: endorse,
+        );
+      }
+      await ensureEnvironmentInitialized();
+    } catch (e) {
+      return ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse);
+    }
+
+    final reqId = ++_silentReqSeq;
+    final completer = Completer<ModEndorseResult>();
+    Future<void> dispatcher(WebviewController c) => _executeSilentEndorseJs(
+          c,
+          reqId: reqId,
+          modId: modId,
+          modUid: modUid,
+          endorse: endorse,
+        );
+
+    final isWarm =
+        _silentCtrl != null && _silentEntry != null && _silentOriginReady;
+    final effectiveTimeout = isWarm ? warmTimeout : coldTimeout;
+
+    final timer = Timer(effectiveTimeout, () {
+      AppLogService.instance.warn(
+        'SilentEndorse',
+        'Windows 同步点赞超时（warm=$isWarm, ${effectiveTimeout.inSeconds}s, modId=$modId）',
+      );
+      resetSilentSession();
+      _completeSilentEndorse(
+        ModEndorseResult(
+          success: false,
+          endorsed: !endorse,
+          errorCode: 'timeout',
+          message: '同步点赞超时，请检查网络或代理后重试。',
+        ),
+      );
+    });
+
+    try {
+      if (isWarm) {
+        _silentEndorseCompleter = completer;
+        _silentEndorseTarget = endorse;
+        _silentReqId = reqId;
+        _silentDispatcher = dispatcher;
+        _bumpSilentIdleTimer();
+        await dispatcher(_silentCtrl!);
+      } else {
+        resetSilentSession();
+        _silentEndorseCompleter = completer;
+        _silentEndorseTarget = endorse;
+        _silentReqId = reqId;
+        _silentDispatcher = dispatcher;
+        await _mountSilentColdSession(overlay);
+      }
+
+      final result = await completer.future;
+      if (isWarm && !result.success) {
+        final code = result.errorCode ?? '';
+        if (code == 'timeout' ||
+            code == 'cf_challenge' ||
+            code == 'not_logged_in') {
+          resetSilentSession();
+        }
+      }
+      return result;
+    } catch (e) {
+      resetSilentSession();
+      final errRes =
+          ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse);
+      _completeSilentEndorse(errRes);
+      return errRes;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  static Future<void> _executeSilentEndorseJs(
+    WebviewController ctrl, {
+    required int reqId,
+    required int modId,
+    required String modUid,
+    required bool endorse,
+  }) async {
+    try {
+      final js = NexusWebViewPage.buildEndorseJsScript(
+        reqId: reqId,
+        modId: modId,
+        modUid: modUid,
+        endorse: endorse,
+        allowDefer: false,
+        postMessageExpr:
+            'if (window.chrome && window.chrome.webview) { window.chrome.webview.postMessage(JSON.stringify(obj)); }',
+      );
+      await ctrl.executeScript(js);
+    } catch (e) {
+      _completeSilentEndorse(
+        ModEndorseResult.fromRawError(e.toString(), targetEndorse: endorse),
+      );
     }
   }
 

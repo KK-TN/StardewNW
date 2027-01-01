@@ -1220,4 +1220,101 @@ Fixed a crash in 1.6.
       }
     });
   });
+
+  group('N 网点赞（Endorse）错误映射与账号分仓持久化测试', () {
+    test('能将 N 网官方各类点赞限制准确映射为中文提示并生成双通道同源脚本', () {
+      final notDownloaded = ModEndorseResult.fromRawError(
+        'NOT_DOWNLOADED_MOD: You must download this mod before endorsing.',
+        targetEndorse: true,
+      );
+      expect(notDownloaded.success, isFalse);
+      expect(notDownloaded.errorCode, 'not_downloaded');
+      expect(notDownloaded.message, contains('先下载过该 MOD'));
+
+      final tooSoon = ModEndorseResult.fromRawError(
+        'TOO_SOON_AFTER_DOWNLOAD: Please wait 15 minutes after downloading.',
+        targetEndorse: true,
+      );
+      expect(tooSoon.errorCode, 'too_soon');
+      expect(tooSoon.message, contains('15 分钟'));
+
+      final ownMod = ModEndorseResult.fromRawError(
+        'IS_OWN_MOD: You cannot endorse your own file.',
+        targetEndorse: true,
+      );
+      expect(ownMod.errorCode, 'own_mod');
+
+      final notLoggedIn = ModEndorseResult.fromRawError(
+        'UNAUTHENTICATED (401)',
+        targetEndorse: true,
+      );
+      expect(notLoggedIn.errorCode, 'not_logged_in');
+
+      // 验证双端共享 JS 包含官方 v2 GraphQL Mutation 与传统同源兜底接口
+      final jsEndorse = NexusWebViewPage.buildEndorseJsScript(
+        reqId: 7,
+        modId: 1915,
+        modUid: '5595645526455',
+        endorse: true,
+        postMessageExpr: 'StardewBridge.postMessage(JSON.stringify(obj))',
+      );
+      expect(jsEndorse, contains('createModEndorsement'));
+      expect(jsEndorse, contains('5595645526455'));
+      expect(jsEndorse, contains('/Core/Libs/Common/Managers/Mods?Endorse'));
+      expect(jsEndorse, contains('mod_id=1915&positive=1'));
+
+      final jsAbstain = NexusWebViewPage.buildEndorseJsScript(
+        reqId: 8,
+        modId: 1915,
+        modUid: '5595645526455',
+        endorse: false,
+        postMessageExpr: 'StardewBridge.postMessage(JSON.stringify(obj))',
+      );
+      expect(jsAbstain, contains('abstainFromModEndorsement'));
+      expect(jsAbstain, contains('mod_id=1915&positive=0'));
+    });
+
+    test('SettingsService 点赞记录按 N 网账号分仓独立保存且互不污染', () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = SettingsService();
+      await svc.init();
+
+      // 账号 A 点赞 MOD #1915
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: false,
+          isWebLoggedIn: true,
+          userId: 1001,
+          username: 'FarmerA',
+        ),
+      );
+      expect(svc.isEndorsed(1915), isFalse);
+      await svc.setEndorsed(1915, true);
+      expect(svc.isEndorsed(1915), isTrue);
+
+      // 切换到账号 B：不会看到账号 A 的点赞状态
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: false,
+          isWebLoggedIn: true,
+          userId: 2002,
+          username: 'FarmerB',
+        ),
+      );
+      expect(svc.isEndorsed(1915), isFalse);
+
+      // 切回账号 A：点赞记录自动恢复，且支持取消点赞
+      await svc.updateUserProfile(
+        const NexusUserProfile(
+          isLoggedIn: false,
+          isWebLoggedIn: true,
+          userId: 1001,
+          username: 'FarmerA',
+        ),
+      );
+      expect(svc.isEndorsed(1915), isTrue);
+      await svc.setEndorsed(1915, false);
+      expect(svc.isEndorsed(1915), isFalse);
+    });
+  });
 }
