@@ -82,7 +82,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(8)
+            .version(9)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -331,6 +331,57 @@ class MainActivity : FlutterActivity() {
                                 runOnUiThread { result.success(count) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("EXTRACT_7Z_ERR", e.message ?: e.toString(), null) }
+                            }
+                        }
+                    }
+
+                    "shizukuReadModTextFile" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val folderName = call.argument<String>("folderName") ?: ""
+                        val relPath = call.argument<String>("relPath") ?: ""
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val text = svc.readModTextFile(modsDir, folderName, relPath)
+                                runOnUiThread { result.success(text) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_READ_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuWriteModTextFile" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val folderName = call.argument<String>("folderName") ?: ""
+                        val relPath = call.argument<String>("relPath") ?: ""
+                        val content = call.argument<String>("content") ?: ""
+                        val backupIfAbsent = call.argument<Boolean>("backupIfAbsent") ?: false
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val ok = svc.writeModTextFile(modsDir, folderName, relPath, content, backupIfAbsent)
+                                runOnUiThread { result.success(ok) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_WRITE_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuRestoreOrDeleteModFile" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        val folderName = call.argument<String>("folderName") ?: ""
+                        val relPath = call.argument<String>("relPath") ?: ""
+                        val restoreFromBackup = call.argument<Boolean>("restoreFromBackup") ?: false
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val ok = svc.restoreOrDeleteModFile(modsDir, folderName, relPath, restoreFromBackup)
+                                runOnUiThread { result.success(ok) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_RESTORE_ERR", e.message, null) }
                             }
                         }
                     }

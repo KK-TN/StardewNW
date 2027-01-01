@@ -220,6 +220,63 @@ class AndroidStorageService {
     return res ?? 0;
   }
 
+  /// 通过 Shizuku 读取指定 MOD 目录下的文本文件（如 manifest.json 或 i18n/default.json）
+  static Future<String> shizukuReadModTextFile({
+    required String folderName,
+    required String relPath,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<String>(
+      'shizukuReadModTextFile',
+      {
+        'modsDir': modsDir,
+        'folderName': folderName,
+        'relPath': relPath,
+      },
+    );
+    return res ?? '';
+  }
+
+  /// 通过 Shizuku 写入指定 MOD 目录下的文本文件（支持首次自动原版备份 + 777 赋权）
+  static Future<bool> shizukuWriteModTextFile({
+    required String folderName,
+    required String relPath,
+    required String content,
+    bool backupIfAbsent = false,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<bool>(
+      'shizukuWriteModTextFile',
+      {
+        'modsDir': modsDir,
+        'folderName': folderName,
+        'relPath': relPath,
+        'content': content,
+        'backupIfAbsent': backupIfAbsent,
+      },
+    );
+    return res ?? false;
+  }
+
+  /// 通过 Shizuku 还原原版备份文件（如 manifest.json）或删除机翻生成文件（如 i18n/zh.json）
+  static Future<bool> shizukuRestoreOrDeleteModFile({
+    required String folderName,
+    required String relPath,
+    required bool restoreFromBackup,
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final res = await _channel.invokeMethod<bool>(
+      'shizukuRestoreOrDeleteModFile',
+      {
+        'modsDir': modsDir,
+        'folderName': folderName,
+        'relPath': relPath,
+        'restoreFromBackup': restoreFromBackup,
+      },
+    );
+    return res ?? false;
+  }
+
   // ==================== 基础存储 & Cookie & SAF 通道 ====================
 
   static Future<bool> hasAllFilesAccess() async {

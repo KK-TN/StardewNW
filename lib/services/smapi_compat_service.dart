@@ -535,7 +535,9 @@ class SmapiCompatService extends ChangeNotifier {
         }
       }
     }
-    return buf.toString().replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
+    return buf
+        .toString()
+        .replaceAllMapped(RegExp(r',(\s*[}\]])'), (m) => m.group(1)!);
   }
 }
 

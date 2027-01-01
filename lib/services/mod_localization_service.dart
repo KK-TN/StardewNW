@@ -42,8 +42,11 @@ class RemoteLanguageInfo {
 
 /// 本地已安装 MOD 的真实磁盘汉化体检状态
 enum LocalChineseStatus {
-  /// 本地目录已包含 i18n/zh*.json 或 content.json 内嵌中文
+  /// 本地目录已包含官方/社区原版 i18n/zh*.json 或 content.json 内嵌中文
   builtInChinese('自带中文'),
+
+  /// 本地目录包含由星露谷NW自动机翻生成的 i18n/zh.json（支持随时一键删除还原）
+  machineTranslatedChinese('机翻中文'),
 
   /// 本地目录虽无中文，但已在同目录安装了启用的配套独立汉化包（如 SVE - Chinese）
   installedTranslationPack('已装汉化'),
@@ -66,6 +69,10 @@ class LocalModI18nProbe {
   const LocalModI18nProbe({
     this.hasI18nFolder = false,
     this.hasChineseI18n = false,
+    this.hasGeneratedZhI18n = false,
+    this.i18nDefaultRelPath = '',
+    this.manifestRelPath = '',
+    this.hasManifestBackup = false,
     this.i18nLanguages = const [],
     this.hasContentJson = false,
     this.contentHasChinese = false,
@@ -75,6 +82,18 @@ class LocalModI18nProbe {
 
   final bool hasI18nFolder;
   final bool hasChineseI18n;
+
+  /// 是否检测到由星露谷NW自动生成的机翻 i18n/zh.json 标记
+  final bool hasGeneratedZhI18n;
+
+  /// 相对该 MOD 根目录的 i18n/default.json（或 en.json）路径，用于一键机翻生成 zh.json
+  final String i18nDefaultRelPath;
+
+  /// 相对该 MOD 根目录的主 manifest.json 路径，用于游戏内 GMCM 列表名中文化
+  final String manifestRelPath;
+
+  /// 是否存在 manifest.json.stardewnw_orig 原版备份（代表列表名已被汉化，支持一键还原）
+  final bool hasManifestBackup;
   final List<String> i18nLanguages;
   final bool hasContentJson;
   final bool contentHasChinese;
@@ -86,6 +105,10 @@ class LocalModI18nProbe {
     return LocalModI18nProbe(
       hasI18nFolder: m['hasI18nFolder'] == true,
       hasChineseI18n: m['hasChineseI18n'] == true,
+      hasGeneratedZhI18n: m['hasGeneratedZhI18n'] == true,
+      i18nDefaultRelPath: (m['i18nDefaultRelPath'] ?? '').toString(),
+      manifestRelPath: (m['manifestRelPath'] ?? '').toString(),
+      hasManifestBackup: m['hasManifestBackup'] == true,
       i18nLanguages: langsRaw.map((e) => e.toString()).toList(),
       hasContentJson: m['hasContentJson'] == true,
       contentHasChinese: m['contentHasChinese'] == true,
@@ -316,15 +339,22 @@ class ModLocalizationService {
     );
   }
 
-  /// 2. 扫描单个本地文件夹（Windows/普通目录端）的 i18n 与 content.json 语言特征
+  /// 2. 扫描单个本地文件夹（Windows/普通目录端）的 i18n、manifest 与 content.json 特征
   static Future<LocalModI18nProbe> probeLocalDirectory(Directory modDir) async {
     bool hasI18n = false;
     bool hasZhI18n = false;
+    bool hasGeneratedZhI18n = false;
+    String i18nDefaultRelPath = '';
+    String manifestRelPath = '';
+    bool hasManifestBackup = false;
     final i18nLangs = <String>{};
     bool hasContentJson = false;
     bool contentHasZh = false;
     bool contentHasTextKeys = false;
     bool hasDll = false;
+
+    String relOf(String fullPath) =>
+        p.relative(fullPath, from: modDir.path).replaceAll('\\', '/');
 
     Future<void> walk(Directory dir, int depth) async {
       if (depth > 3) return;
@@ -336,11 +366,22 @@ class ModLocalizationService {
             if (lower == 'i18n') {
               hasI18n = true;
               await for (final f in entity.list(followLinks: false)) {
-                if (f is File && f.path.toLowerCase().endsWith('.json')) {
-                  final code = p.basenameWithoutExtension(f.path).toLowerCase();
-                  i18nLangs.add(code);
-                  if (isChineseI18nCode(code)) {
-                    hasZhI18n = true;
+                if (f is File) {
+                  final fLower = p.basename(f.path).toLowerCase();
+                  if (fLower == '.stardewnw_zh_gen') {
+                    hasGeneratedZhI18n = true;
+                  } else if (fLower.endsWith('.json')) {
+                    final code =
+                        p.basenameWithoutExtension(f.path).toLowerCase();
+                    i18nLangs.add(code);
+                    if (isChineseI18nCode(code)) {
+                      hasZhI18n = true;
+                    }
+                    if (code == 'default' && i18nDefaultRelPath.isEmpty) {
+                      i18nDefaultRelPath = relOf(f.path);
+                    } else if (code == 'en' && i18nDefaultRelPath.isEmpty) {
+                      i18nDefaultRelPath = relOf(f.path);
+                    }
                   }
                 }
               }
@@ -348,7 +389,14 @@ class ModLocalizationService {
               await walk(entity, depth + 1);
             }
           } else if (entity is File) {
-            if (lower.endsWith('.dll')) {
+            if (lower == 'manifest.json' &&
+                depth <= 1 &&
+                manifestRelPath.isEmpty) {
+              manifestRelPath = relOf(entity.path);
+              if (await File('${entity.path}.stardewnw_orig').exists()) {
+                hasManifestBackup = true;
+              }
+            } else if (lower.endsWith('.dll')) {
               hasDll = true;
             } else if (lower == 'content.json' && !hasContentJson) {
               hasContentJson = true;
@@ -365,6 +413,10 @@ class ModLocalizationService {
     return LocalModI18nProbe(
       hasI18nFolder: hasI18n,
       hasChineseI18n: hasZhI18n,
+      hasGeneratedZhI18n: hasGeneratedZhI18n,
+      i18nDefaultRelPath: i18nDefaultRelPath,
+      manifestRelPath: manifestRelPath,
+      hasManifestBackup: hasManifestBackup,
       i18nLanguages: i18nLangs.toList(),
       hasContentJson: hasContentJson,
       contentHasChinese: contentHasZh,
@@ -460,15 +512,23 @@ class ModLocalizationService {
         continue;
       }
 
-      // 情况 2：目录内实锤检测到 i18n/zh*.json 中文语言文件
+      // 情况 2：目录内实锤检测到 i18n/zh*.json 中文语言文件（区分星露谷NW自动机翻 vs 官方自带）
       if (m.probe.hasChineseI18n) {
-        results[m.key] = LocalModAuditResult(
-          status: LocalChineseStatus.builtInChinese,
-          detailHint: langsZh.isNotEmpty
-              ? '内置中文（本地共 ${langsZh.length} 种语言：${langsZh.take(4).join('、')}${langsZh.length > 4 ? '等' : ''}）'
-              : '已检测到本地 i18n/zh.json 中文语言包',
-          detectedLanguagesZh: langsZh,
-        );
+        if (m.probe.hasGeneratedZhI18n) {
+          results[m.key] = LocalModAuditResult(
+            status: LocalChineseStatus.machineTranslatedChinese,
+            detailHint: '已由星露谷NW自动生成 i18n/zh.json（可随时一键删除或换装人工精翻）',
+            detectedLanguagesZh: langsZh,
+          );
+        } else {
+          results[m.key] = LocalModAuditResult(
+            status: LocalChineseStatus.builtInChinese,
+            detailHint: langsZh.isNotEmpty
+                ? '内置中文（本地共 ${langsZh.length} 种语言：${langsZh.take(4).join('、')}${langsZh.length > 4 ? '等' : ''}）'
+                : '已检测到本地 i18n/zh.json 中文语言包',
+            detectedLanguagesZh: langsZh,
+          );
+        }
         continue;
       }
 

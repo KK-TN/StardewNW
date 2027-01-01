@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/download_manager_service.dart';
+import '../../services/local_mod_patcher_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/mod_localization_service.dart';
 import '../../services/nexus_api_service.dart';
@@ -417,7 +418,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
       if (raw.startsWith('\uFEFF')) raw = raw.substring(1);
       // 兼容 SMAPI manifest.json 常见单行注释与尾逗号
       raw = raw.replaceAll(RegExp(r'^\s*//.*$', multiLine: true), '');
-      raw = raw.replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
+      raw = raw.replaceAllMapped(RegExp(r',(\s*[}\]])'), (m) => m.group(1)!);
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) return decoded;
     } catch (_) {}
@@ -564,6 +565,628 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
+  String get _currentModsDir => Platform.isAndroid
+      ? _effectiveAndroidModsDir
+      : widget.settingsService.settings.gameModsDir.trim();
+
+  bool get _useShizuku =>
+      Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready;
+
+  /// 打开「游戏内 MOD 汉化助手」底部面板（方案 A：GMCM 列表名一键汉化/还原 + 方案 B：i18n 一键机翻/清理）
+  Future<void> _openInGameLocalizationTools() async {
+    final canLocalizeNames = _mods
+        .where(
+          (m) =>
+              m.enabled &&
+              !m.probe.hasManifestBackup &&
+              m.probe.manifestRelPath.isNotEmpty &&
+              !widget.translationService.isMostlyChinese(m.name),
+        )
+        .toList();
+    final backedUpNames =
+        _mods.where((m) => m.probe.hasManifestBackup).toList();
+
+    final canMachineI18n = _mods
+        .where(
+          (m) =>
+              m.enabled &&
+              _auditResults[m.folderName]?.status ==
+                  LocalChineseStatus.missingChinese &&
+              m.probe.i18nDefaultRelPath.isNotEmpty,
+        )
+        .toList();
+    final generatedI18nMods =
+        _mods.where((m) => m.probe.hasGeneratedZhI18n).toList();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.auto_fix_high_rounded,
+                        size: 20,
+                        color: Color(0xFF1B8A5A),
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '游戏内 MOD 汉化助手',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '专治进游戏点开 GMCM 满屏英文分不清谁是谁、以及冷门 MOD 没汉化包的问题。所有修改均自动备份，随时一键无损还原。',
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      height: 1.4,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+
+                  // 方案 A：GMCM 游戏内列表名汉化
+                  Card(
+                    margin: EdgeInsets.zero,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.list_alt_rounded,
+                                size: 17,
+                                color: Color(0xFF1B8A5A),
+                              ),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text(
+                                  '游戏内 MOD 列表名汉化（GMCM 防迷路）',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            '将 manifest.json 显示名改为「中文名 (英文原名)」，绝不碰 UniqueID 与前置依赖。当前可汉化 ${canLocalizeNames.length} 个，已汉化 ${backedUpNames.length} 个。',
+                            style: TextStyle(
+                              fontSize: 11.8,
+                              height: 1.42,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              FilledButton.icon(
+                                onPressed: canLocalizeNames.isEmpty
+                                    ? null
+                                    : () {
+                                        Navigator.pop(ctx);
+                                        _batchLocalizeManifestNames(
+                                          canLocalizeNames,
+                                        );
+                                      },
+                                icon: const Icon(
+                                  Icons.translate_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  '一键汉化列表名 (${canLocalizeNames.length})',
+                                ),
+                              ),
+                              if (backedUpNames.isNotEmpty)
+                                OutlinedButton.icon(
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _batchRestoreManifestNames(backedUpNames);
+                                  },
+                                  icon: const Icon(
+                                    Icons.restore_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    '一键还原英文 (${backedUpNames.length})',
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 方案 B：缺汉化 MOD 一键机翻生成 i18n/zh.json
+                  Card(
+                    margin: EdgeInsets.zero,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.subtitles_outlined,
+                                size: 17,
+                                color: Colors.purple.shade700,
+                              ),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text(
+                                  '缺汉化 MOD 自动生成 i18n/zh.json',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            '把含 i18n/default.json 的英文 MOD 菜单与设置项自动机翻生成 zh.json（严格保护 {{变量}} 占位符）。可生成 ${canMachineI18n.length} 个，已生成 ${generatedI18nMods.length} 个。\n提示：超过 500 条的大型剧情包批量时会自动跳过，建议用「找汉化」装社区人工精翻。',
+                            style: TextStyle(
+                              fontSize: 11.8,
+                              height: 1.42,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              FilledButton.tonalIcon(
+                                onPressed: canMachineI18n.isEmpty
+                                    ? null
+                                    : () {
+                                        Navigator.pop(ctx);
+                                        _batchGenerateMachineZhI18n(
+                                          canMachineI18n,
+                                        );
+                                      },
+                                icon: const Icon(
+                                  Icons.bolt_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  '一键机翻缺汉化 (${canMachineI18n.length})',
+                                ),
+                              ),
+                              if (generatedI18nMods.isNotEmpty)
+                                OutlinedButton.icon(
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _batchDeleteGeneratedZhI18n(
+                                      generatedI18nMods,
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    '清理全部机翻 (${generatedI18nMods.length})',
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 方案 A：单个或批量汉化本地 MOD 的 manifest.json 显示名（含原版备份）
+  Future<void> _batchLocalizeManifestNames(
+    List<LocalInstalledMod> targets,
+  ) async {
+    if (targets.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    bool cancelled = false;
+    int done = 0;
+    int okCount = 0;
+    String curLabel = '正在批量获取中文译名...';
+    StateSetter? dialogSetState;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          dialogSetState = setS;
+          return AlertDialog(
+            title: const Text('正在汉化游戏内 MOD 列表名'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(curLabel, style: const TextStyle(fontSize: 12.5)),
+                const SizedBox(height: 10),
+                LinearProgressIndicator(
+                  value: targets.isEmpty ? null : done / targets.length,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '$done / ${targets.length}（已成功 $okCount 个）',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => cancelled = true,
+                child: const Text('停止'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    try {
+      // 先一次性批量翻译全部尚未缓存的英文模组名，极大提速且避免限流
+      final zhList = await widget.translationService.translateBatchToZh(
+        targets.map((m) => m.name).toList(),
+      );
+      for (int i = 0; i < targets.length; i++) {
+        if (cancelled) break;
+        final mod = targets[i];
+        final zhName = (i < zhList.length && zhList[i].isNotEmpty)
+            ? zhList[i]
+            : (_zhNames[mod.folderName] ?? '');
+        curLabel = '正在写入：${mod.name}';
+        dialogSetState?.call(() {});
+
+        if (zhName.isNotEmpty && zhName != mod.name) {
+          final ok = await LocalModPatcherService.localizeModDisplayName(
+            modsDir: _currentModsDir,
+            folderName: mod.folderName,
+            manifestRelPath: mod.probe.manifestRelPath,
+            zhDisplayName: zhName,
+            useAndroidShizuku: _useShizuku,
+          );
+          if (ok) okCount++;
+        }
+        done = i + 1;
+        dialogSetState?.call(() {});
+      }
+    } finally {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+
+    await _refreshAll();
+    if (!mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          okCount > 0
+              ? '已完成！成功将 $okCount 个 MOD 的游戏内列表名汉化为中英对照，重启游戏即可在 GMCM 看到中文！'
+              : '未有可修改的新模组名称（可能已是中文或缺少 manifest.json）。',
+        ),
+      ),
+    );
+  }
+
+  /// 方案 A：单个或批量一键还原原版英文 manifest.json
+  Future<void> _batchRestoreManifestNames(
+    List<LocalInstalledMod> targets,
+  ) async {
+    if (targets.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    int restored = 0;
+    for (final mod in targets) {
+      final ok = await LocalModPatcherService.restoreModDisplayName(
+        modsDir: _currentModsDir,
+        folderName: mod.folderName,
+        manifestRelPath: mod.probe.manifestRelPath,
+        useAndroidShizuku: _useShizuku,
+      );
+      if (ok) restored++;
+    }
+    await _refreshAll();
+    if (!mounted) return;
+    messenger.showSnackBar(
+      SnackBar(content: Text('已无损还原 $restored 个 MOD 的原版英文 manifest.json！')),
+    );
+  }
+
+  /// 方案 B：为单个缺汉化 MOD 生成机翻 `i18n/zh.json`（含超长包温馨确认与实时进度条）
+  Future<void> _generateSingleMachineZhI18n(LocalInstalledMod mod) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final entryCount = await LocalModPatcherService.countI18nEntries(
+      modsDir: _currentModsDir,
+      folderName: mod.folderName,
+      i18nDefaultRelPath: mod.probe.i18nDefaultRelPath,
+      useAndroidShizuku: _useShizuku,
+    );
+    if (!mounted) return;
+    if (entryCount == 0) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('该模组的 i18n/default.json 为空或无法解析。')),
+      );
+      return;
+    }
+    if (entryCount > 500) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('文本条目较多提示'),
+          content: Text(
+            '「${_zhNames[mod.folderName] ?? mod.name}」的语言文件共有 $entryCount 条文本，属于较大型剧情/内容包。\n\n'
+            '建议优先点「找汉化」安装社区人工精翻包；如果确定未找到精翻包，也可继续自动机翻（耗时约 ${(entryCount / 40).ceil() * 2} 秒，随时可一键删除还原）。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('继续自动机翻'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) return;
+    }
+
+    bool cancelled = false;
+    int done = 0;
+    int total = entryCount;
+    StateSetter? dialogSetState;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          dialogSetState = setS;
+          return AlertDialog(
+            title: Text(
+              '正在机翻：${_zhNames[mod.folderName] ?? mod.name}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 15.5),
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '自动保护 {{变量}} 与游戏对话控制符，生成标准 i18n/zh.json...',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                LinearProgressIndicator(
+                  value: total > 0 ? done / total : null,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '已完成 $done / $total 条',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => cancelled = true,
+                child: const Text('取消'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    String? errMsg;
+    int generated = 0;
+    try {
+      generated = await LocalModPatcherService.generateMachineZhI18n(
+        modsDir: _currentModsDir,
+        folderName: mod.folderName,
+        i18nDefaultRelPath: mod.probe.i18nDefaultRelPath,
+        translationService: widget.translationService,
+        useAndroidShizuku: _useShizuku,
+        onProgress: (d, t) {
+          done = d;
+          total = t;
+          dialogSetState?.call(() {});
+        },
+        isCancelled: () => cancelled,
+      );
+    } catch (e) {
+      errMsg = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+
+    if (errMsg != null) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('机翻未完成：$errMsg')));
+      return;
+    }
+
+    await _refreshAll();
+    if (!mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          '生成成功！已为「${_zhNames[mod.folderName] ?? mod.name}」写入 $generated 条中文至 i18n/zh.json，重启游戏即生效！',
+        ),
+      ),
+    );
+  }
+
+  /// 方案 B：批量为中小型缺汉化 MOD 一键生成 `i18n/zh.json`（自动跳过 >500 条的大型剧情包）
+  Future<void> _batchGenerateMachineZhI18n(
+    List<LocalInstalledMod> targets,
+  ) async {
+    if (targets.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    bool cancelled = false;
+    int modIdx = 0;
+    int okMods = 0;
+    int skippedLarge = 0;
+    String statusLine = '准备扫描语言文件...';
+    StateSetter? dialogSetState;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          dialogSetState = setS;
+          return AlertDialog(
+            title: const Text('批量机翻生成 i18n/zh.json'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(statusLine, style: const TextStyle(fontSize: 12.2)),
+                const SizedBox(height: 10),
+                LinearProgressIndicator(
+                  value: targets.isEmpty ? null : modIdx / targets.length,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '进度：$modIdx / ${targets.length}（已生成 $okMods 个${skippedLarge > 0 ? '，跳过大包 $skippedLarge 个' : ''}）',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => cancelled = true,
+                child: const Text('停止'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    try {
+      for (int i = 0; i < targets.length; i++) {
+        if (cancelled) break;
+        final mod = targets[i];
+        final title = _zhNames[mod.folderName] ?? mod.name;
+        statusLine = '正在检查：$title';
+        dialogSetState?.call(() {});
+
+        final count = await LocalModPatcherService.countI18nEntries(
+          modsDir: _currentModsDir,
+          folderName: mod.folderName,
+          i18nDefaultRelPath: mod.probe.i18nDefaultRelPath,
+          useAndroidShizuku: _useShizuku,
+        );
+        if (count == 0) {
+          modIdx = i + 1;
+          dialogSetState?.call(() {});
+          continue;
+        }
+        if (count > 500) {
+          skippedLarge++;
+          modIdx = i + 1;
+          dialogSetState?.call(() {});
+          continue;
+        }
+
+        try {
+          await LocalModPatcherService.generateMachineZhI18n(
+            modsDir: _currentModsDir,
+            folderName: mod.folderName,
+            i18nDefaultRelPath: mod.probe.i18nDefaultRelPath,
+            translationService: widget.translationService,
+            useAndroidShizuku: _useShizuku,
+            onProgress: (d, t) {
+              statusLine = '正在翻译：$title（$d / $t 条）';
+              dialogSetState?.call(() {});
+            },
+            isCancelled: () => cancelled,
+          );
+          okMods++;
+        } catch (_) {}
+        modIdx = i + 1;
+        dialogSetState?.call(() {});
+      }
+    } finally {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+
+    await _refreshAll();
+    if (!mounted) return;
+    final skipTip = skippedLarge > 0
+        ? '；另有 $skippedLarge 个超大包(>500条)已跳过，建议单点「找汉化」装人工精翻。'
+        : '，重启游戏即可看到中文设置项！';
+    messenger.showSnackBar(
+      SnackBar(content: Text('批量完成：成功为 $okMods 个 MOD 生成了 i18n/zh.json$skipTip')),
+    );
+  }
+
+  /// 方案 B：删除单个或全部由星露谷NW生成的机翻 `i18n/zh.json`
+  Future<void> _batchDeleteGeneratedZhI18n(
+    List<LocalInstalledMod> targets,
+  ) async {
+    if (targets.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    int deleted = 0;
+    for (final mod in targets) {
+      final ok = await LocalModPatcherService.deleteGeneratedZhI18n(
+        modsDir: _currentModsDir,
+        folderName: mod.folderName,
+        i18nDefaultRelPath: mod.probe.i18nDefaultRelPath,
+        useAndroidShizuku: _useShizuku,
+      );
+      if (ok) deleted++;
+    }
+    await _refreshAll();
+    if (!mounted) return;
+    messenger.showSnackBar(
+      SnackBar(content: Text('已清理 $deleted 个 MOD 的自动机翻 zh.json！')),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isAndroidShizukuReady =
@@ -613,6 +1236,19 @@ class _LocalModsPageState extends State<LocalModsPage> {
       appBar: AppBar(
         title: const Text('本地模组'),
         actions: [
+          if (canShowList && _mods.isNotEmpty)
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: _openInGameLocalizationTools,
+              icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
+              label: const Text(
+                '游戏内汉化',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
           IconButton(
             tooltip: '刷新状态与目录',
             onPressed: _refreshAll,
@@ -1039,12 +1675,18 @@ class _LocalModsPageState extends State<LocalModsPage> {
     final isJumping = _resolvingJump.contains(mod.folderName);
     final audit = _auditResults[mod.folderName];
     final isMissingZh = audit?.status == LocalChineseStatus.missingChinese;
+    final isMachineZh =
+        audit?.status == LocalChineseStatus.machineTranslatedChinese;
+    final canGenMachineZh =
+        isMissingZh && mod.probe.i18nDefaultRelPath.isNotEmpty;
 
     Color zhBadgeColor(LocalChineseStatus st) {
       switch (st) {
         case LocalChineseStatus.builtInChinese:
         case LocalChineseStatus.installedTranslationPack:
           return const Color(0xFF1B8A5A);
+        case LocalChineseStatus.machineTranslatedChinese:
+          return Colors.purple.shade700;
         case LocalChineseStatus.isTranslationPackSelf:
           return Colors.blue.shade700;
         case LocalChineseStatus.noTranslationNeeded:
@@ -1189,12 +1831,32 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         ],
                       ),
                     ),
+                  if (mod.probe.hasManifestBackup)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1B8A5A).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: const Text(
+                        '列表已汉化',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF1B8A5A),
+                        ),
+                      ),
+                    ),
                   Text('作者: ${mod.author}',
                       style: const TextStyle(fontSize: 11.5)),
                 ],
               ),
               if (audit != null &&
                   (isMissingZh ||
+                      isMachineZh ||
                       audit.status ==
                           LocalChineseStatus.installedTranslationPack)) ...[
                 const SizedBox(height: 3),
@@ -1206,7 +1868,9 @@ class _LocalModsPageState extends State<LocalModsPage> {
                     fontSize: 10.8,
                     color: isMissingZh
                         ? const Color(0xFFB45309)
-                        : const Color(0xFF1B8A5A),
+                        : (isMachineZh
+                            ? Colors.purple.shade700
+                            : const Color(0xFF1B8A5A)),
                   ),
                 ),
               ],
@@ -1223,14 +1887,17 @@ class _LocalModsPageState extends State<LocalModsPage> {
                 ),
               ],
               const SizedBox(height: 4),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 4,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   if (isMissingZh)
                     FilledButton.tonalIcon(
                       style: FilledButton.styleFrom(
                         visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
                         backgroundColor:
                             const Color(0xFFD97706).withValues(alpha: 0.16),
                         foregroundColor: const Color(0xFFB45309),
@@ -1240,16 +1907,54 @@ class _LocalModsPageState extends State<LocalModsPage> {
                       label: const Text(
                         '找汉化',
                         style: TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 11.2,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
-                  if (isMissingZh) const SizedBox(width: 4),
+                  if (canGenMachineZh)
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        backgroundColor:
+                            Colors.purple.withValues(alpha: 0.14),
+                        foregroundColor: Colors.purple.shade700,
+                      ),
+                      onPressed: () => _generateSingleMachineZhI18n(mod),
+                      icon: const Icon(Icons.bolt_rounded, size: 13.5),
+                      label: const Text(
+                        '机翻生成',
+                        style: TextStyle(
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  if (isMachineZh)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 7),
+                      ),
+                      onPressed: () => _batchDeleteGeneratedZhI18n([mod]),
+                      icon: Icon(
+                        Icons.restore_rounded,
+                        size: 13.5,
+                        color: Colors.purple.shade700,
+                      ),
+                      label: Text(
+                        '删机翻',
+                        style: TextStyle(
+                          fontSize: 11.2,
+                          color: Colors.purple.shade700,
+                        ),
+                      ),
+                    ),
                   TextButton.icon(
                     style: TextButton.styleFrom(
                       visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
                     ),
                     onPressed:
                         isJumping ? null : () => _jumpToOriginalMod(mod),
@@ -1259,30 +1964,52 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             height: 12,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.open_in_new_rounded, size: 14),
+                        : const Icon(Icons.open_in_new_rounded, size: 13.5),
                     label: Text(
-                      isJumping ? '匹配中...' : '查看原 MOD',
-                      style: const TextStyle(fontSize: 11.5),
+                      isJumping ? '匹配中...' : '原 MOD',
+                      style: const TextStyle(fontSize: 11.2),
                     ),
                   ),
-                  TextButton.icon(
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                    ),
-                    onPressed: () => _deleteSingleMod(mod),
-                    icon: Icon(
-                      Icons.delete_outline,
-                      size: 14,
-                      color: theme.colorScheme.error,
-                    ),
-                    label: Text(
-                      '卸载',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: theme.colorScheme.error,
+                  PopupMenuButton<String>(
+                    tooltip: '更多操作',
+                    padding: EdgeInsets.zero,
+                    iconSize: 18,
+                    onSelected: (act) {
+                      if (act == 'localize_name') {
+                        _batchLocalizeManifestNames([mod]);
+                      } else if (act == 'restore_name') {
+                        _batchRestoreManifestNames([mod]);
+                      } else if (act == 'find_zh') {
+                        _openFindTranslationSheet(mod);
+                      } else if (act == 'delete') {
+                        _deleteSingleMod(mod);
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      if (!mod.probe.hasManifestBackup &&
+                          mod.probe.manifestRelPath.isNotEmpty &&
+                          !widget.translationService.isMostlyChinese(mod.name))
+                        const PopupMenuItem(
+                          value: 'localize_name',
+                          child: Text('汉化游戏内列表名 (GMCM)'),
+                        ),
+                      if (mod.probe.hasManifestBackup)
+                        const PopupMenuItem(
+                          value: 'restore_name',
+                          child: Text('还原原版英文列表名'),
+                        ),
+                      const PopupMenuItem(
+                        value: 'find_zh',
+                        child: Text('搜索 N 网配套汉化包'),
                       ),
-                    ),
+                      PopupMenuItem(
+                        value: 'delete',
+                        child: Text(
+                          '卸载该模组',
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -1379,6 +2106,7 @@ class _FindTranslationBottomSheetState
       });
     }
   }
+
 
   @override
   Widget build(BuildContext context) {

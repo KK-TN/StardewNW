@@ -9,6 +9,7 @@ import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/asset_patch_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
+import 'package:stardew_nw/services/local_mod_patcher_service.dart';
 import 'package:stardew_nw/services/mod_conflict_service.dart';
 import 'package:stardew_nw/services/mod_localization_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
@@ -954,6 +955,107 @@ Fixed a crash in 1.6.
         ),
         'Stardew Valley Expanded',
       );
+    });
+  });
+
+  group('LocalModPatcherService 游戏内列表名汉化与 i18n 占位符保护测试', () {
+    test('manifest.json 仅改顶层 Name、绝不动 UniqueID，且支持字节级备份与 100% 还原', () async {
+      const sampleManifest = '''
+{
+  // 这是作者自带的注释，https://smapi.io 不应被误删
+  "Name": "Better Ranching",
+  "Author": "Urbanyeti",
+  "Version": "1.9.0",
+  "UniqueID": "Urbanyeti.BetterRanching",
+  "EntryDll": "BetterRanching.dll",
+  "UpdateKeys": [ "Nexus:859", ],
+}
+''';
+      final localized = LocalModPatcherService.buildLocalizedManifestContent(
+        rawManifestText: sampleManifest,
+        zhDisplayName: '更好的牧场',
+      );
+      expect(localized, isNotNull);
+      expect(localized, contains('"Name": "更好的牧场 (Better Ranching)"'));
+      expect(localized, contains('"UniqueID": "Urbanyeti.BetterRanching"'));
+      expect(localized, contains('"EntryDll": "BetterRanching.dll"'));
+
+      // 防重复套娃：对已含中文的 manifest 不允许二次包裹
+      final twice = LocalModPatcherService.buildLocalizedManifestContent(
+        rawManifestText: localized!,
+        zhDisplayName: '更好的牧场',
+      );
+      expect(twice, isNull);
+
+      // 真实磁盘目录端到端写入 -> 自动备份 -> 无损还原验证
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_gmcm_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'BetterRanching'));
+        await modDir.create(recursive: true);
+        final manifestFile = File(p.join(modDir.path, 'manifest.json'));
+        await manifestFile.writeAsString(sampleManifest);
+
+        final ok = await LocalModPatcherService.localizeModDisplayName(
+          modsDir: tmpDir.path,
+          folderName: 'BetterRanching',
+          manifestRelPath: 'manifest.json',
+          zhDisplayName: '更好的牧场',
+          useAndroidShizuku: false,
+        );
+        expect(ok, isTrue);
+        expect(
+          await File('${manifestFile.path}.stardewnw_orig').exists(),
+          isTrue,
+        );
+        expect(
+          await manifestFile.readAsString(),
+          contains('更好的牧场 (Better Ranching)'),
+        );
+
+        final restored = await LocalModPatcherService.restoreModDisplayName(
+          modsDir: tmpDir.path,
+          folderName: 'BetterRanching',
+          manifestRelPath: 'manifest.json',
+          useAndroidShizuku: false,
+        );
+        expect(restored, isTrue);
+        expect(await manifestFile.readAsString(), sampleManifest);
+        expect(
+          await File('${manifestFile.path}.stardewnw_orig').exists(),
+          isFalse,
+        );
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('SMAPI i18n 插值变量与对话控制符能 100% 保护并精准还原', () {
+      const raw =
+          'Hello {{playerName}}, you got {0} gold!#\$b#Welcome to %farm!\$h^Check https://smapi.io';
+      final pRes = LocalModPatcherService.protectSmapiI18nTokens(raw);
+      expect(pRes.masked, isNot(contains('{{playerName}}')));
+      expect(pRes.masked, isNot(contains('{0}')));
+      expect(pRes.masked, isNot(contains('#\$b#')));
+      expect(pRes.masked, isNot(contains('%farm')));
+      expect(pRes.masked, isNot(contains('\$h')));
+
+      // 模拟机翻引擎把占位符两侧加空格或改小写的情况
+      final fakeZh = pRes.masked
+          .replaceFirst('Hello', '你好')
+          .replaceFirst('you got', '你获得了')
+          .replaceFirst('gold!', '金币！')
+          .replaceFirst('Welcome to', '欢迎来到')
+          .replaceFirst('Check', '查看')
+          .replaceFirst('@@V0@@', ' @@ v0 @@ ');
+      final restored =
+          LocalModPatcherService.restoreSmapiI18nTokens(fakeZh, pRes.tokens);
+      expect(restored, contains('{{playerName}}'));
+      expect(restored, contains('{0}'));
+      expect(restored, contains('#\$b#'));
+      expect(restored, contains('%farm'));
+      expect(restored, contains('\$h'));
+      expect(restored, contains('^'));
+      expect(restored, contains('https://smapi.io'));
     });
   });
 }

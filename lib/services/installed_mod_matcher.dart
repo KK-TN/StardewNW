@@ -292,7 +292,7 @@ class InstalledModMatcher {
       var raw = await file.readAsString();
       if (raw.startsWith('\uFEFF')) raw = raw.substring(1);
       raw = raw.replaceAll(RegExp(r'^\s*//.*$', multiLine: true), '');
-      raw = raw.replaceAll(RegExp(r',(\s*[}\]])'), r'$1');
+      raw = raw.replaceAllMapped(RegExp(r',(\s*[}\]])'), (m) => m.group(1)!);
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) return decoded;
     } catch (_) {}

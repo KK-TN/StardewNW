@@ -11,4 +11,7 @@ interface ISmapiFileService {
     int applyPatchZipToMod(String modsDirPath, String zipPath, String targetModFolder, String mappingsJson) = 7;
     int installFromStagingDir(String modsDirPath, String stagingDirPath, String fallbackFolderName) = 8;
     int applyPatchFromStagingDir(String modsDirPath, String stagingDirPath, String targetModFolder, String mappingsJson) = 9;
+    String readModTextFile(String modsDirPath, String folderName, String relPath) = 10;
+    boolean writeModTextFile(String modsDirPath, String folderName, String relPath, String content, boolean backupIfAbsent) = 11;
+    boolean restoreOrDeleteModFile(String modsDirPath, String folderName, String relPath, boolean restoreFromBackup) = 12;
 }

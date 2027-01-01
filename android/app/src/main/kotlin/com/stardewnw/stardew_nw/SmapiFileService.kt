@@ -425,6 +425,121 @@ class SmapiFileService : ISmapiFileService.Stub {
         return replacedCount
     }
 
+    override fun readModTextFile(
+        modsDirPath: String?,
+        folderName: String?,
+        relPath: String?
+    ): String {
+        if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank() || relPath.isNullOrBlank()) {
+            return ""
+        }
+        val cleanRel = relPath.replace("\\", "/").trimStart('/')
+        if (cleanRel.isEmpty() || cleanRel.contains("..")) return ""
+        val modRoot = File(modsDirPath, folderName)
+        val target = File(modRoot, cleanRel)
+        if (!target.exists() || !target.isFile) return ""
+        if (!target.canonicalPath.startsWith(modRoot.canonicalPath)) return ""
+        return try {
+            target.readText(Charsets.UTF_8)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    override fun writeModTextFile(
+        modsDirPath: String?,
+        folderName: String?,
+        relPath: String?,
+        content: String?,
+        backupIfAbsent: Boolean
+    ): Boolean {
+        if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank() || relPath.isNullOrBlank() || content == null) {
+            return false
+        }
+        val cleanRel = relPath.replace("\\", "/").trimStart('/')
+        if (cleanRel.isEmpty() || cleanRel.contains("..")) return false
+        val baseMods = File(modsDirPath)
+        val modRoot = File(baseMods, folderName)
+        if (!modRoot.exists() || !modRoot.isDirectory) return false
+        if (!modRoot.canonicalPath.startsWith(baseMods.canonicalPath)) return false
+
+        val target = File(modRoot, cleanRel)
+        if (!target.canonicalPath.startsWith(modRoot.canonicalPath)) return false
+
+        return try {
+            target.parentFile?.let { pDir ->
+                if (!pDir.exists()) pDir.mkdirs()
+                pDir.setReadable(true, false)
+                pDir.setWritable(true, false)
+                pDir.setExecutable(true, false)
+            }
+            if (backupIfAbsent && target.exists() && target.isFile) {
+                val backup = File(target.absolutePath + ".stardewnw_orig")
+                if (!backup.exists()) {
+                    target.copyTo(backup, overwrite = false)
+                    backup.setReadable(true, false)
+                    backup.setWritable(true, false)
+                }
+            }
+            target.writeText(content, Charsets.UTF_8)
+            target.setReadable(true, false)
+            target.setWritable(true, false)
+            try {
+                val safePath = target.parentFile?.absolutePath?.replace("\"", "\\\"") ?: return true
+                val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                proc.waitFor()
+            } catch (_: Exception) {
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override fun restoreOrDeleteModFile(
+        modsDirPath: String?,
+        folderName: String?,
+        relPath: String?,
+        restoreFromBackup: Boolean
+    ): Boolean {
+        if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank() || relPath.isNullOrBlank()) {
+            return false
+        }
+        val cleanRel = relPath.replace("\\", "/").trimStart('/')
+        if (cleanRel.isEmpty() || cleanRel.contains("..")) return false
+        val baseMods = File(modsDirPath)
+        val modRoot = File(baseMods, folderName)
+        if (!modRoot.exists() || !modRoot.isDirectory) return false
+        if (!modRoot.canonicalPath.startsWith(baseMods.canonicalPath)) return false
+
+        val target = File(modRoot, cleanRel)
+        if (!target.canonicalPath.startsWith(modRoot.canonicalPath)) return false
+
+        return try {
+            if (restoreFromBackup) {
+                val backup = File(target.absolutePath + ".stardewnw_orig")
+                if (!backup.exists() || !backup.isFile) return false
+                backup.copyTo(target, overwrite = true)
+                target.setReadable(true, false)
+                target.setWritable(true, false)
+                backup.delete()
+                try {
+                    val safePath = target.parentFile?.absolutePath?.replace("\"", "\\\"")
+                    if (safePath != null) {
+                        val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "chmod -R 777 \"$safePath\""))
+                        proc.waitFor()
+                    }
+                } catch (_: Exception) {
+                }
+                true
+            } else {
+                if (target.exists()) target.delete() else true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun collectMatchingRelPaths(
         modRoot: File,
         current: File,
@@ -542,12 +657,17 @@ class SmapiFileService : ISmapiFileService.Stub {
     private fun attachLocalizationProbe(modDir: File, outObj: JSONObject) {
         var hasI18n = false
         var hasZhI18n = false
+        var hasGeneratedZhI18n = false
+        var i18nDefaultRelPath = ""
+        var manifestRelPath = ""
+        var hasManifestBackup = false
         val i18nLangs = linkedSetOf<String>()
         var hasContentJson = false
         var contentHasZh = false
         var contentHasTextKeys = false
         var hasDll = false
 
+        val modRootPrefix = modDir.absolutePath.trimEnd(File.separatorChar) + File.separator
         val zhCodeSet = setOf("zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "zh-hans", "zh-hant")
         val textKeyRegex = Regex(
             "(Characters/Dialogue|Data/Events|Strings/|Data/mail|Data/Quests|" +
@@ -558,6 +678,8 @@ class SmapiFileService : ISmapiFileService.Stub {
         val cnCharRegex = Regex("[\\u4e00-\\u9fa5]")
         val zhLangCondRegex = Regex("\"Language\"\\s*:\\s*\"zh\"", RegexOption.IGNORE_CASE)
 
+        fun relOf(f: File): String = f.absolutePath.removePrefix(modRootPrefix).replace("\\", "/")
+
         fun walk(dir: File, depth: Int) {
             if (depth > 3) return
             for (item in dir.listFiles() ?: emptyArray()) {
@@ -566,17 +688,32 @@ class SmapiFileService : ISmapiFileService.Stub {
                     if (lower == "i18n") {
                         hasI18n = true
                         for (f in item.listFiles() ?: emptyArray()) {
-                            if (f.isFile && f.name.lowercase().endsWith(".json")) {
-                                val code = f.nameWithoutExtension.lowercase()
-                                i18nLangs.add(code)
-                                if (zhCodeSet.contains(code)) hasZhI18n = true
+                            if (f.isFile) {
+                                val fLower = f.name.lowercase()
+                                if (fLower == ".stardewnw_zh_gen") {
+                                    hasGeneratedZhI18n = true
+                                } else if (fLower.endsWith(".json")) {
+                                    val code = f.nameWithoutExtension.lowercase()
+                                    i18nLangs.add(code)
+                                    if (zhCodeSet.contains(code)) hasZhI18n = true
+                                    if (code == "default" && i18nDefaultRelPath.isEmpty()) {
+                                        i18nDefaultRelPath = relOf(f)
+                                    } else if (code == "en" && i18nDefaultRelPath.isEmpty()) {
+                                        i18nDefaultRelPath = relOf(f)
+                                    }
+                                }
                             }
                         }
                     } else if (depth < 2 && !lower.startsWith(".")) {
                         walk(item, depth + 1)
                     }
                 } else if (item.isFile) {
-                    if (lower.endsWith(".dll")) {
+                    if (lower == "manifest.json" && depth <= 1 && manifestRelPath.isEmpty()) {
+                        manifestRelPath = relOf(item)
+                        if (File(item.absolutePath + ".stardewnw_orig").exists()) {
+                            hasManifestBackup = true
+                        }
+                    } else if (lower.endsWith(".dll")) {
                         hasDll = true
                     } else if (lower == "content.json" && !hasContentJson) {
                         hasContentJson = true
@@ -601,6 +738,10 @@ class SmapiFileService : ISmapiFileService.Stub {
         walk(modDir, 0)
         outObj.put("hasI18nFolder", hasI18n)
         outObj.put("hasChineseI18n", hasZhI18n)
+        outObj.put("hasGeneratedZhI18n", hasGeneratedZhI18n)
+        outObj.put("i18nDefaultRelPath", i18nDefaultRelPath)
+        outObj.put("manifestRelPath", manifestRelPath)
+        outObj.put("hasManifestBackup", hasManifestBackup)
         val langArr = JSONArray()
         for (l in i18nLangs) langArr.put(l)
         outObj.put("i18nLanguages", langArr)
