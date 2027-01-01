@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'android_storage_service.dart';
 import 'app_log_service.dart';
+import 'system_proxy_service.dart';
 
 /// 应用版本更新信息模型
 class AppReleaseInfo {
@@ -31,7 +32,7 @@ class AppReleaseInfo {
 /// 具备双通道容灾：优先 GitHub REST API；若公共代理节点触发 403 API 限流，
 /// 自动无感降级到 `releases/latest` 网页 302 重定向解析，永不限流！
 class AppUpdateService extends ChangeNotifier {
-  static const String currentVersion = '1.10.1';
+  static const String currentVersion = '1.11.0';
   static const String latestReleaseApi =
       'https://api.github.com/repos/KK-TN/StardewNW/releases/latest';
   static const String latestReleasePage =
@@ -96,7 +97,16 @@ class AppUpdateService extends ChangeNotifier {
 
     final rawTag = (data['tag_name'] ?? '').toString().trim();
     final latest = rawTag.replaceFirst(RegExp(r'^[vV]'), '');
-    final notes = (data['body'] ?? '包含新功能与体验优化。').toString().trim();
+    var notes = (data['body'] ?? '').toString().trim();
+    if (_isGenericCompareOnlyNotes(notes) && latest.isNotEmpty) {
+      final fetched = await _fetchReleaseNotesFromRepo('v$latest');
+      if (fetched != null && fetched.isNotEmpty) {
+        notes = fetched;
+      }
+    }
+    if (notes.isEmpty) {
+      notes = '- 包含新功能与体验优化。';
+    }
     final htmlUrl = (data['html_url'] ??
             'https://github.com/KK-TN/StardewNW/releases')
         .toString();
@@ -161,15 +171,48 @@ class AppUpdateService extends ChangeNotifier {
         ? 'https://github.com/KK-TN/StardewNW/releases/download/$tag/$assetName'
         : null;
 
+    final notes = (await _fetchReleaseNotesFromRepo(tag)) ??
+        '- 已检测到新版本 $tag，包含新功能与体验优化。';
+
     return AppReleaseInfo(
       latestVersion: latest,
       currentVersion: currentVersion,
       hasUpdate: _isVersionNewer(latest, currentVersion),
-      releaseNotes: '已检测到新版本 $tag（可在发布页查看完整更新说明）。',
+      releaseNotes: notes,
       htmlUrl: 'https://github.com/KK-TN/StardewNW/releases/tag/$tag',
       downloadUrl: downloadUrl,
       assetName: assetName,
     );
+  }
+
+  /// 判断 Release body 是否仅为 GitHub 自动生成的纯英文 Full Changelog 链接
+  static bool _isGenericCompareOnlyNotes(String body) {
+    final t = body.trim();
+    if (t.isEmpty) return true;
+    final nonEmptyLines =
+        t.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (nonEmptyLines.length <= 2 &&
+        nonEmptyLines.every((l) => l.contains('Full Changelog'))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 从仓库 tag 对应的 `docs/release_notes.md` 拉取精简中文更新内容（302 降级时同样可见）
+  Future<String?> _fetchReleaseNotesFromRepo(String tag) async {
+    try {
+      final resp = await _dio.get<String>(
+        'https://raw.githubusercontent.com/KK-TN/StardewNW/$tag/docs/release_notes.md',
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 8),
+        ),
+      );
+      final text = (resp.data ?? '').trim();
+      return text.isNotEmpty ? text : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 在软件内直接下载最新安装包（带进度回调）；Android 下载完自动拉起系统覆盖安装，Windows 自动原地更新
@@ -201,19 +244,38 @@ class AppUpdateService extends ChangeNotifier {
             : 'StardewNW-v${release.latestVersion}-Windows-x64.zip');
     final savePath = p.join(updateDir.path, fileName);
 
-    await _dio.download(
-      url,
-      savePath,
-      options: Options(
-        receiveTimeout: const Duration(minutes: 10),
-        followRedirects: true,
-      ),
-      onReceiveProgress: (received, total) {
-        if (total > 0) {
-          onProgress((received / total).clamp(0.0, 1.0));
-        }
-      },
-    );
+    // 下载前主动刷新一次 Windows 系统代理探测（防止用户刚开启加速器软件）
+    if (Platform.isWindows) {
+      SystemProxyService.detectWindowsSystemProxy(forceRefresh: true);
+    }
+
+    try {
+      await _dio.download(
+        url,
+        savePath,
+        options: Options(
+          sendTimeout: const Duration(seconds: 30),
+          receiveTimeout: const Duration(minutes: 10),
+          followRedirects: true,
+        ),
+        onReceiveProgress: (received, total) {
+          if (total > 0) {
+            onProgress((received / total).clamp(0.0, 1.0));
+          }
+        },
+      );
+    } on DioException catch (e) {
+      final msg = switch (e.type) {
+        DioExceptionType.connectionTimeout ||
+        DioExceptionType.sendTimeout ||
+        DioExceptionType.receiveTimeout =>
+          '连接 GitHub 下载服务器超时，请确认加速器/代理已正常开启，或点击「前往发布页」用浏览器下载。',
+        DioExceptionType.connectionError =>
+          '无法连接 GitHub 下载服务器，请检查网络代理后重试，或点击「前往发布页」下载。',
+        _ => '下载安装包失败（${e.message ?? e.type.name}），可重试或前往发布页下载。',
+      };
+      throw Exception(msg);
+    }
 
     if (Platform.isAndroid) {
       await AndroidStorageService.installApk(savePath);

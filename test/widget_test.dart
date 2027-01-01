@@ -15,6 +15,7 @@ import 'package:stardew_nw/services/mod_localization_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
+import 'package:stardew_nw/services/system_proxy_service.dart';
 import 'package:stardew_nw/services/translation_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
 import 'package:stardew_nw/utils/bbcode_parser.dart';
@@ -1163,6 +1164,26 @@ Fixed a crash in 1.6.
       } finally {
         await tmpDir.delete(recursive: true);
       }
+    });
+  });
+
+  group('SystemProxyService Windows 系统代理格式解析测试', () {
+    test('能正确解析带协议、无协议及分协议格式的 Windows ProxyServer 字符串', () {
+      expect(
+        SystemProxyService.parseWindowsProxyServer('http://127.0.0.1:65532'),
+        '127.0.0.1:65532',
+      );
+      expect(
+        SystemProxyService.parseWindowsProxyServer('127.0.0.1:7890'),
+        '127.0.0.1:7890',
+      );
+      expect(
+        SystemProxyService.parseWindowsProxyServer(
+          'http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892',
+        ),
+        '127.0.0.1:7891',
+      );
+      expect(SystemProxyService.parseWindowsProxyServer(''), isNull);
     });
   });
 }

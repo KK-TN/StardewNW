@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import '../models/mod_models.dart';
+import 'system_proxy_service.dart';
 
 /// Nexus Mods 接口服务（基于 v2 GraphQL 公开接口 + v1 会员直链接口）
 class NexusApiService {
@@ -27,18 +28,15 @@ class NexusApiService {
     );
   }
 
-  /// 根据用户设置同步更新代理和 API Key 配置
+  /// 根据用户设置同步更新代理和 API Key 配置（Windows 自动检测并接管系统代理）
   void applySettings(AppSettings settings) {
     _currentSettings = settings;
+    SystemProxyService.applyGlobalOverrides(settings);
     _dio.httpClientAdapter = IOHttpClientAdapter(
       createHttpClient: () {
         final client = HttpClient();
-        if (settings.useCustomProxy &&
-            settings.proxyHost.isNotEmpty &&
-            settings.proxyPort.isNotEmpty) {
-          final proxy = '${settings.proxyHost}:${settings.proxyPort}';
-          client.findProxy = (uri) => 'PROXY $proxy; DIRECT';
-        }
+        client.findProxy =
+            (uri) => SystemProxyService.findProxyForUri(uri, settings);
         return client;
       },
     );

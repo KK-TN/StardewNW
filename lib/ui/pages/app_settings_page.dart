@@ -7,6 +7,7 @@ import '../../services/mod_installer_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
+import '../../services/system_proxy_service.dart';
 import '../../services/translation_service.dart';
 import 'feedback_page.dart';
 
@@ -129,6 +130,75 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
     }
   }
 
+  /// 将 Release Markdown 列表渲染为清晰的「标题加粗 + 正文」要点样式
+  Widget _buildReleaseNotesView(ThemeData theme, String rawNotes) {
+    final lines = rawNotes
+        .replaceAll('\r\n', '\n')
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) {
+      return const Text('包含新功能与体验优化。', style: TextStyle(fontSize: 12.2));
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: lines.map((line) {
+        final isBullet = line.startsWith('- ') || line.startsWith('* ');
+        final clean = isBullet ? line.substring(2).trim() : line;
+        final boldMatch =
+            RegExp(r'^\*\*(.+?)\*\*\s*[:：]?\s*(.*)$').firstMatch(clean);
+        final Widget textWidget;
+        if (boldMatch != null) {
+          final head = boldMatch.group(1)!.trim();
+          final body = boldMatch.group(2)!.trim();
+          textWidget = Text.rich(
+            TextSpan(
+              style: TextStyle(
+                fontSize: 12.2,
+                height: 1.48,
+                color: theme.colorScheme.onSurface,
+              ),
+              children: [
+                TextSpan(
+                  text: head,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                if (body.isNotEmpty) TextSpan(text: '：$body'),
+              ],
+            ),
+          );
+        } else {
+          textWidget = Text(
+            clean.replaceAll('**', ''),
+            style: const TextStyle(fontSize: 12.2, height: 1.48),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 5),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (isBullet)
+                Padding(
+                  padding: const EdgeInsets.only(top: 1, right: 6),
+                  child: Text(
+                    '•',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                ),
+              Expanded(child: textWidget),
+            ],
+          ),
+        );
+      }).toList(),
+    );
+  }
+
   Future<void> _showUpdateDialog(
     AppUpdateService updateService,
     AppReleaseInfo info,
@@ -172,23 +242,36 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                     ),
                   ),
                   const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 14,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 5),
+                      const Text(
+                        '本次更新内容',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
                   ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 200),
+                    constraints: const BoxConstraints(maxHeight: 210),
                     child: SingleChildScrollView(
                       child: Container(
                         width: double.infinity,
-                        padding: const EdgeInsets.all(10),
+                        padding: const EdgeInsets.fromLTRB(10, 9, 10, 4),
                         decoration: BoxDecoration(
                           color: theme.colorScheme.surfaceContainerHighest
                               .withValues(alpha: 0.55),
                           borderRadius: BorderRadius.circular(8),
                         ),
-                        child: Text(
-                          info.releaseNotes.isNotEmpty
-                              ? info.releaseNotes
-                              : '包含新功能与体验优化。',
-                          style: const TextStyle(fontSize: 12, height: 1.5),
-                        ),
+                        child: _buildReleaseNotesView(theme, info.releaseNotes),
                       ),
                     ),
                   ),
@@ -480,6 +563,75 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                               widget.apiService.applySettings(next);
                             },
                           ),
+                          if (Platform.isWindows && !s.useCustomProxy) ...[
+                            Builder(
+                              builder: (ctx) {
+                                final sysProxy = SystemProxyService
+                                    .detectWindowsSystemProxy();
+                                final detected =
+                                    sysProxy != null && sysProxy.isNotEmpty;
+                                return Container(
+                                  width: double.infinity,
+                                  margin: const EdgeInsets.only(top: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: (detected
+                                            ? const Color(0xFF1B8A5A)
+                                            : theme.colorScheme.outline)
+                                        .withValues(alpha: 0.10),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        detected
+                                            ? Icons.check_circle_outline_rounded
+                                            : Icons.info_outline_rounded,
+                                        size: 15,
+                                        color: detected
+                                            ? const Color(0xFF1B8A5A)
+                                            : theme.colorScheme.outline,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          detected
+                                              ? '已自动接管 Windows 系统代理：$sysProxy（无需手动填端口）'
+                                              : '当前未开启 Windows 系统代理（如开 TUN 全局模式则直连即可）',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: detected
+                                                ? const Color(0xFF1B8A5A)
+                                                : theme.colorScheme
+                                                    .onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ),
+                                      IconButton(
+                                        tooltip: '重新检测系统代理',
+                                        visualDensity: VisualDensity.compact,
+                                        icon: const Icon(
+                                          Icons.refresh_rounded,
+                                          size: 16,
+                                        ),
+                                        onPressed: () {
+                                          SystemProxyService
+                                              .detectWindowsSystemProxy(
+                                            forceRefresh: true,
+                                          );
+                                          widget.apiService.applySettings(s);
+                                          setState(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
                           if (s.useCustomProxy) ...[
                             const SizedBox(height: 8),
                             Row(
