@@ -6,6 +6,7 @@ import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/asset_patch_service.dart';
 import '../../services/installed_mod_matcher.dart';
+import '../../services/local_mod_health_service.dart';
 import '../../services/mod_conflict_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/settings_service.dart';
@@ -142,15 +143,29 @@ class ModArchiveInstallHelper {
         if (overlayStatus == 'cancelled' || !context.mounted) return false;
 
         if (shizuku == ShizukuStatus.ready) {
-          final fallbackName = p.basenameWithoutExtension(record.localPath);
+          final rawFallback = record.fileName.trim().isNotEmpty
+              ? p.basenameWithoutExtension(record.fileName.trim())
+              : (record.modName.trim().isNotEmpty
+                  ? record.modName.trim()
+                  : p.basenameWithoutExtension(record.localPath));
+          final fallbackName = rawFallback
+              .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+              .trim();
           final count =
               await AndroidStorageService.shizukuInstallFromStagingDir(
             stagingDir: stagingDir.path,
-            fallbackFolderName: fallbackName,
+            fallbackFolderName:
+                fallbackName.isNotEmpty ? fallbackName : 'InstalledMod',
             modsDir: targetDir,
           );
           if (count <= 0) {
-            throw Exception('未写入任何有效文件（错误码 $count）');
+            final reason = switch (count) {
+              -2 => '暂存解压目录不存在',
+              -3 => 'Shizuku 进程暂无权读取解压目录，请尝试重启 Shizuku 或重新下载',
+              -4 => '压缩包解压后内部无有效文件',
+              _ => '未写入任何有效文件（错误码 $count）',
+            };
+            throw Exception(reason);
           }
           if (markInDownloads) {
             await settingsService.markInstalled(record.localPath);
@@ -317,6 +332,42 @@ class ModArchiveInstallHelper {
     }
 
     final messenger = ScaffoldMessenger.of(context);
+
+    // 扫描已安装本地 MOD（用于识别 Portraiture #999 框架目录 & 手动选择目标 MOD 兜底）
+    List<InstalledModSnapshot> allInstalledMods = const [];
+    try {
+      final scan = await InstalledModMatcher.scanLocalMods(settingsService);
+      allInstalledMods = List<InstalledModSnapshot>.from(scan.mods)
+        ..sort(
+          (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        );
+    } catch (_) {}
+    if (!context.mounted) return 'cancelled';
+
+    // 检测本地是否已安装 Portraiture (#999 画像框架)，专门处理无 manifest.json 的纯 PNG 高清立绘包（如 #15234 Portraits）
+    InstalledModSnapshot? installedPortraiture;
+    for (final m in allInstalledMods) {
+      final uidLower = m.uniqueId.trim().toLowerCase();
+      final nameLower = m.name.toLowerCase();
+      final folderLower =
+          m.folderName.replaceFirst(RegExp(r'^\.+'), '').toLowerCase();
+      if (m.nexusId == 999 ||
+          uidLower == 'platonymous.portraiture' ||
+          nameLower == 'portraiture' ||
+          folderLower == 'portraiture') {
+        installedPortraiture = m;
+        break;
+      }
+    }
+
+    final rawPackName = (rec.fileName.trim().isNotEmpty
+            ? p.basenameWithoutExtension(rec.fileName.trim())
+            : rec.modName.trim())
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .trim();
+    final portraiturePackName =
+        rawPackName.isNotEmpty ? rawPackName : 'CustomPortraits';
+
     List<PatchTargetCandidate> candidates = const [];
     try {
       candidates = await AssetPatchService.findMatchingInstalledMods(
@@ -330,17 +381,7 @@ class ModArchiveInstallHelper {
     }
     if (!context.mounted) return 'cancelled';
 
-    List<InstalledModSnapshot> fallbackInstalledMods = const [];
-    if (candidates.isEmpty) {
-      try {
-        final scan = await InstalledModMatcher.scanLocalMods(settingsService);
-        fallbackInstalledMods = List<InstalledModSnapshot>.from(scan.mods)
-          ..sort(
-            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
-          );
-      } catch (_) {}
-    }
-    if (!context.mounted) return 'cancelled';
+    final fallbackInstalledMods = allInstalledMods;
 
     int selectedIdx = 0;
     String? manualTargetFolder = fallbackInstalledMods.isNotEmpty
@@ -348,20 +389,33 @@ class ModArchiveInstallHelper {
         : null;
     final customRelPaths = <int, Map<String, String>>{};
 
+    final dialogTitle = inspection.isPortraiturePack
+        ? '检测到 Portraiture 高清肖像包'
+        : (inspection.isXnbGameContentPatch
+            ? '检测到 .xnb 原版游戏替换包'
+            : '检测到图片/资源替换补丁');
+
     final action = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final theme = Theme.of(ctx);
           return AlertDialog(
-            title: const Row(
+            title: Row(
               children: [
-                Icon(Icons.auto_fix_high_rounded, color: Color(0xFF1B8A5A)),
-                SizedBox(width: 8),
+                Icon(
+                  inspection.isXnbGameContentPatch
+                      ? Icons.warning_amber_rounded
+                      : Icons.auto_fix_high_rounded,
+                  color: inspection.isXnbGameContentPatch
+                      ? const Color(0xFFD97706)
+                      : const Color(0xFF1B8A5A),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '检测到图片/资源替换补丁',
-                    style: TextStyle(fontSize: 16),
+                    dialogTitle,
+                    style: const TextStyle(fontSize: 16),
                   ),
                 ),
               ],
@@ -382,12 +436,67 @@ class ModArchiveInstallHelper {
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
-                        '压缩包无 manifest.json，含待替换文件：$fileSummary$moreSuffix。\n直接新建文件夹放进 Mods 不会生效，需精准覆盖到前置主 MOD 对应位置。',
+                        inspection.isPortraiturePack
+                            ? '压缩包内为 ${inspection.patchEntries.length} 张纯 PNG 角色立绘（无 manifest.json）。直接放进 Mods 根目录会被 SMAPI 报「目录结构错误」，必须装进 Portraiture/Portraits 子目录！'
+                            : (inspection.isXnbGameContentPatch
+                                ? '压缩包内全是 .xnb 原版游戏文件（$fileSummary$moreSuffix），属于电脑端直接覆盖游戏本体 Content 目录的老式补丁。\n手机版与 SMAPI 均无法将其直接装入 Mods（必报「目录结构错误」），建议改用 Content Patcher 或 Portraiture 版美化！'
+                                : '压缩包无 manifest.json，含待替换文件：$fileSummary$moreSuffix。\n直接新建文件夹放进 Mods 不会生效且会报「目录结构错误」，需精准覆盖到前置主 MOD 对应位置。'),
                         style: const TextStyle(fontSize: 12, height: 1.42),
                       ),
                     ),
                     const SizedBox(height: 10),
-                    if (candidates.isEmpty) ...[
+                    if (inspection.isPortraiturePack) ...[
+                      if (installedPortraiture != null)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1B8A5A).withValues(alpha: 0.10),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color:
+                                  const Color(0xFF1B8A5A).withValues(alpha: 0.38),
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '已自动检测到本机 Portraiture 框架（${installedPortraiture.folderName}）！',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF1B8A5A),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '点击下方按钮将自动写入：\n${installedPortraiture.folderName}/Portraits/$portraiturePackName/\n（装完后 0 红字，进游戏对话时按 P 键即可切换该套立绘）',
+                                style: const TextStyle(fontSize: 11.8, height: 1.42),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFD97706).withValues(alpha: 0.10),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color:
+                                  const Color(0xFFD97706).withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: const Text(
+                            '暂未在本机 Mods 中检测到前置框架「Portraiture (#999)」。\n请先点击下方按钮前往安装 Portraiture，装好后再回来一键装入本立绘包即可！',
+                            style: TextStyle(fontSize: 12.2, height: 1.45),
+                          ),
+                        ),
+                      if (candidates.isNotEmpty) const SizedBox(height: 10),
+                    ],
+                    if (candidates.isEmpty && !inspection.isPortraiturePack) ...[
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.all(10),
@@ -433,7 +542,7 @@ class ModArchiveInstallHelper {
                           },
                         ),
                       ],
-                    ] else ...[
+                    ] else if (candidates.isNotEmpty) ...[
                       Text(
                         '已为你找到 ${candidates.length} 个包含同名文件的已安装 MOD（默认选中最匹配项）：',
                         style: TextStyle(
@@ -613,24 +722,41 @@ class ModArchiveInstallHelper {
                 onPressed: () => Navigator.pop(ctx, 'cancel'),
                 child: const Text('取消'),
               ),
-              if (candidates.isEmpty &&
+              if (inspection.isPortraiturePack &&
+                  installedPortraiture == null &&
+                  onOpenModDetail != null)
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, 'open_portraiture'),
+                  child: const Text('去装 Portraiture (#999)'),
+                ),
+              if (!inspection.isPortraiturePack &&
+                  candidates.isEmpty &&
                   onOpenModDetail != null &&
                   rec.modId > 0)
                 FilledButton(
                   onPressed: () => Navigator.pop(ctx, 'open_mod'),
                   child: const Text('回原 MOD 装前置'),
                 ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, 'normal'),
-                child: const Text('按普通模组安装'),
-              ),
+              if (!inspection.isXnbGameContentPatch)
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'normal'),
+                  child: const Text('仍按普通模组安装'),
+                ),
+              if (inspection.isPortraiturePack && installedPortraiture != null)
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'portraiture_install'),
+                  icon: const Icon(Icons.portrait_rounded, size: 16),
+                  label: const Text('装入 Portraiture 肖像目录'),
+                ),
               if (candidates.isNotEmpty)
                 FilledButton.icon(
                   onPressed: () => Navigator.pop(ctx, 'patch'),
                   icon: const Icon(Icons.bolt_rounded, size: 16),
                   label: const Text('一键覆盖替换'),
                 )
-              else if (manualTargetFolder != null &&
+              else if (!inspection.isPortraiturePack &&
+                  !inspection.isXnbGameContentPatch &&
+                  manualTargetFolder != null &&
                   manualTargetFolder!.isNotEmpty)
                 FilledButton.icon(
                   onPressed: () => Navigator.pop(ctx, 'manual_patch'),
@@ -644,6 +770,43 @@ class ModArchiveInstallHelper {
     );
 
     if (action == 'normal') return 'fallback_normal';
+    if (action == 'open_portraiture') {
+      onOpenModDetail?.call(999);
+      return 'cancelled';
+    }
+    if (action == 'portraiture_install' && installedPortraiture != null) {
+      final mappings = AssetPatchService.buildPortraitureInstallMappings(
+        inspection: inspection,
+        packFolderName: portraiturePackName,
+      );
+      try {
+        final written = await AssetPatchService.applyPatchFromStagingDir(
+          modsDir: targetModsDir,
+          stagingDir: stagingDir,
+          targetModFolder: installedPortraiture.folderName,
+          mappings: mappings,
+          useAndroidShizuku: useAndroidShizuku,
+        );
+        if (written <= 0) {
+          throw Exception('未成功写入立绘文件（返回码 $written）');
+        }
+        if (markInDownloads) {
+          await settingsService.markInstalled(rec.localPath);
+        }
+        settingsService.notifyLocalModsMutated();
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '装入成功！已将 $written 张立绘写入「${installedPortraiture.folderName}/Portraits/$portraiturePackName」，进游戏按 P 切换生效！',
+            ),
+          ),
+        );
+        return 'installed';
+      } catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('装入 Portraiture 失败：$e')));
+        return 'cancelled';
+      }
+    }
     if (action == 'open_mod') {
       if (onOpenModDetail != null && rec.modId > 0) {
         onOpenModDetail(rec.modId);
@@ -771,14 +934,21 @@ class ModArchiveInstallHelper {
       }
     }
 
-    final matchedPairs =
-        <({StagingModPackage pkg, InstalledModSnapshot target})>[];
+    final matchedPairs = <({
+      StagingModPackage pkg,
+      InstalledModSnapshot target,
+      String targetSubdir,
+    })>[];
     for (final pkg in packages) {
       final uid = pkg.uniqueId.trim().toLowerCase();
       if (uid.isEmpty) continue;
       final existing = localByUid[uid];
       if (existing != null) {
-        matchedPairs.add((pkg: pkg, target: existing));
+        matchedPairs.add((
+          pkg: pkg,
+          target: existing,
+          targetSubdir: existing.probe.subdirForUniqueId(pkg.uniqueId),
+        ));
       }
     }
     if (matchedPairs.isEmpty || !context.mounted) {
@@ -841,6 +1011,14 @@ class ModArchiveInstallHelper {
                     final extra = pair.pkg.fileRelPaths.length > 4
                         ? ' 等 ${pair.pkg.fileRelPaths.length} 个文件'
                         : '（共 ${pair.pkg.fileRelPaths.length} 个文件）';
+                    final targetDirLabel = pair.targetSubdir.isEmpty
+                        ? pair.target.folderName
+                        : '${pair.target.folderName}/${pair.targetSubdir}';
+                    final verHint = pair.pkg.version.isNotEmpty &&
+                            pair.target.version.isNotEmpty &&
+                            pair.target.version != '-'
+                        ? '（v${pair.target.version} → v${pair.pkg.version}）'
+                        : '';
                     return Container(
                       width: double.infinity,
                       margin: const EdgeInsets.only(bottom: 8),
@@ -857,7 +1035,7 @@ class ModArchiveInstallHelper {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '目标 MOD：${pair.target.name}',
+                            '目标 MOD：${pair.target.name}$verHint',
                             style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
@@ -865,7 +1043,7 @@ class ModArchiveInstallHelper {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '覆盖到目录：${pair.target.folderName}',
+                            '覆盖到目录：$targetDirLabel',
                             style: TextStyle(
                               fontSize: 11,
                               color: theme.colorScheme.outline,
@@ -909,13 +1087,28 @@ class ModArchiveInstallHelper {
     try {
       int totalWritten = 0;
       final matchedUids = <String>{};
+      final isRecTranslation = RegExp(
+        r'(chinese|中文|汉化|漢化|\bchs\b|\bcht\b|\bcn\b)',
+        caseSensitive: false,
+      ).hasMatch('${rec.modName} ${rec.fileName}');
       for (final pair in matchedPairs) {
         matchedUids.add(pair.pkg.uniqueId.trim().toLowerCase());
+        // 若正在合并覆盖的是旧版汉化包（版本号低于已安装主 MOD），自动保留主 MOD 的 manifest.json，防止覆盖汉化导致版本号倒退触发假更新
+        final preserveNewerManifest =
+            (pair.pkg.hasChineseFiles || isRecTranslation) &&
+                pair.target.version.isNotEmpty &&
+                pair.pkg.version.isNotEmpty &&
+                LocalModHealthService.isRemoteVersionNewer(
+                  pair.target.version,
+                  pair.pkg.version,
+                );
         totalWritten += await AssetPatchService.mergeModPackageIntoExisting(
           modsDir: targetModsDir,
           stagingDir: stagingDir,
           pkg: pair.pkg,
           targetModFolder: pair.target.folderName,
+          targetSubdir: pair.targetSubdir,
+          preserveManifest: preserveNewerManifest,
           useAndroidShizuku: useAndroidShizuku,
         );
       }

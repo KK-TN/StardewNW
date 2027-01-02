@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import '../models/mod_models.dart';
+import 'mod_export_service.dart';
 import 'mod_installer_service.dart';
 import 'nexus_api_service.dart';
 import 'settings_service.dart';
@@ -168,6 +169,21 @@ class DownloadManagerService extends ChangeNotifier {
         },
       );
 
+      // 兼容新版 N 网 CDN 无扩展名 UUID 文件：下载完立即按文件头魔数补全真实扩展名（.zip/.rar/.7z）
+      String finalSavePath = savePath;
+      if (p.extension(finalSavePath).isEmpty && await File(finalSavePath).exists()) {
+        try {
+          final detectedExt =
+              await ModExportService.detectArchiveExtensionFromFile(
+            finalSavePath,
+            fallbackName: task.fileName,
+          );
+          final renamedPath = '$finalSavePath$detectedExt';
+          await File(finalSavePath).rename(renamedPath);
+          finalSavePath = renamedPath;
+        } catch (_) {}
+      }
+
       _activeTasks.removeWhere((t) => t.taskId == task.taskId);
       _cancelTokens.remove(task.taskId);
       await settings.addDownloadRecord(
@@ -176,7 +192,7 @@ class DownloadManagerService extends ChangeNotifier {
           fileId: task.fileId,
           modName: task.modName,
           fileName: task.fileName,
-          localPath: savePath,
+          localPath: finalSavePath,
           downloadedAt: DateTime.now(),
           installed: false,
         ),

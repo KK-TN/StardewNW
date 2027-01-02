@@ -580,6 +580,93 @@ class SettingsService extends ChangeNotifier {
     }
   }
 
+  /// 卸载指定本地模组后，同步复位下载管理中对应记录的「已安装」标记，避免下载管理与 MOD 详情页残留「已安装」
+  Future<void> markUninstalledForMod({
+    int nexusId = 0,
+    String modName = '',
+    String folderName = '',
+  }) async {
+    String norm(String s) => s
+        .toLowerCase()
+        .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+        .replaceAll(RegExp(r'\[[^\]]*\]'), ' ')
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fa5]'), '');
+
+    final nameKey = norm(modName);
+    final folderKey = norm(folderName.replaceFirst(RegExp(r'^\.+'), ''));
+    bool changed = false;
+
+    for (int i = 0; i < _downloads.length; i++) {
+      final old = _downloads[i];
+      if (!old.installed) continue;
+      bool matched = nexusId > 0 && old.modId == nexusId;
+      if (!matched) {
+        final recName = norm(old.modName);
+        final recFile = norm(old.fileName);
+        if (nameKey.length >= 4 &&
+            (recName == nameKey ||
+                recFile == nameKey ||
+                recFile.contains(nameKey) ||
+                nameKey.contains(recName) && recName.length >= 5)) {
+          matched = true;
+        } else if (folderKey.length >= 4 &&
+            (recName == folderKey ||
+                recFile == folderKey ||
+                recFile.contains(folderKey))) {
+          matched = true;
+        }
+      }
+      if (matched) {
+        _downloads[i] = DownloadedModRecord(
+          modId: old.modId,
+          fileId: old.fileId,
+          modName: old.modName,
+          fileName: old.fileName,
+          localPath: old.localPath,
+          downloadedAt: old.downloadedAt,
+          installed: false,
+        );
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await _prefs?.setString(
+        _dlKey(_activeBucketKey),
+        jsonEncode(_downloads.map((e) => e.toJson()).toList()),
+      );
+      notifyListeners();
+      onAccountDataMutated?.call();
+    }
+  }
+
+  /// 一键清空全部本地模组后，同步将下载管理中所有记录的「已安装」标记复位
+  Future<void> markAllUninstalled() async {
+    bool changed = false;
+    for (int i = 0; i < _downloads.length; i++) {
+      final old = _downloads[i];
+      if (!old.installed) continue;
+      _downloads[i] = DownloadedModRecord(
+        modId: old.modId,
+        fileId: old.fileId,
+        modName: old.modName,
+        fileName: old.fileName,
+        localPath: old.localPath,
+        downloadedAt: old.downloadedAt,
+        installed: false,
+      );
+      changed = true;
+    }
+    if (changed) {
+      await _prefs?.setString(
+        _dlKey(_activeBucketKey),
+        jsonEncode(_downloads.map((e) => e.toJson()).toList()),
+      );
+      notifyListeners();
+      onAccountDataMutated?.call();
+    }
+  }
+
   /// 导出当前账号的完整数据快照（用于 WebDAV 云同步与本地 .json 备份文件）
   Map<String, dynamic> exportAccountSnapshot() {
     return {

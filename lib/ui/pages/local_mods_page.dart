@@ -88,6 +88,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
   bool _scanning = false;
   bool _checkingUpdates = false;
   bool _pendingRefresh = false;
+  int _suppressSettingsRefreshDepth = 0;
+  int _scanEpoch = 0;
   String? _scanError;
   int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化, 4: 可更新, 5: 缺前置
   String _selectedCategoryGroupId = 'all';
@@ -108,7 +110,17 @@ class _LocalModsPageState extends State<LocalModsPage> {
   }
 
   void _onSettingsChanged() {
+    if (_suppressSettingsRefreshDepth > 0) return;
     if (mounted) _refreshAll();
+  }
+
+  Future<void> _runWithoutSelfRefresh(Future<void> Function() action) async {
+    _suppressSettingsRefreshDepth++;
+    try {
+      await action();
+    } finally {
+      _suppressSettingsRefreshDepth--;
+    }
   }
 
   String get _effectiveAndroidModsDir {
@@ -231,19 +243,42 @@ class _LocalModsPageState extends State<LocalModsPage> {
       await for (final entity in root.list(followLinks: false)) {
         if (entity is! Directory) continue;
         final folderName = p.basename(entity.path);
+        if (folderName.startsWith('.stardewnw_deleted_') ||
+            folderName.startsWith('.stardewnw_staging_') ||
+            folderName == '.stardewnw_trash') {
+          continue;
+        }
         final isEnabled = !folderName.startsWith('.');
         final manifest = await _readManifestRecursive(entity, depth: 0);
         final probe = await ModLocalizationService.probeLocalDirectory(entity);
+        dynamic readManifestRaw(String key) {
+          if (manifest == null) return null;
+          if (manifest.containsKey(key)) return manifest[key];
+          final kl = key.toLowerCase();
+          for (final entry in manifest.entries) {
+            if (entry.key.toLowerCase() == kl) return entry.value;
+          }
+          return null;
+        }
+
+        final mName = readManifestRaw('Name')?.toString().trim();
+        final mVer =
+            LocalModHealthService.normalizeManifestVersion(readManifestRaw('Version'));
+        final mAuthor = readManifestRaw('Author')?.toString().trim();
+        final mDesc = readManifestRaw('Description')?.toString().trim();
+        final mUid = readManifestRaw('UniqueID')?.toString().trim();
         found.add(
           LocalInstalledMod(
             dirPath: entity.path,
             folderName: folderName,
-            name: manifest?['Name']?.toString() ??
-                (isEnabled ? folderName : folderName.substring(1)),
-            version: manifest?['Version']?.toString() ?? '-',
-            author: manifest?['Author']?.toString() ?? '未知作者',
-            description: manifest?['Description']?.toString() ?? '',
-            uniqueId: manifest?['UniqueID']?.toString() ?? '',
+            name: (mName != null && mName.isNotEmpty)
+                ? mName
+                : (isEnabled ? folderName : folderName.substring(1)),
+            version: mVer,
+            author:
+                (mAuthor != null && mAuthor.isNotEmpty) ? mAuthor : '未知作者',
+            description: mDesc ?? '',
+            uniqueId: mUid ?? '',
             nexusId: _extractNexusId(manifest),
             enabled: isEnabled,
             probe: probe,
@@ -367,39 +402,124 @@ class _LocalModsPageState extends State<LocalModsPage> {
   List<LocalModHealthInput> _buildHealthInputs(
     List<LocalInstalledMod> list, {
     Map<String, int>? resolvedOverride,
+    Map<String, LocalModAuditResult>? auditOverride,
   }) {
     final resMap = resolvedOverride ?? _resolvedNexusIds;
+    final audits = auditOverride ?? _auditResults;
     return list
         .map(
-          (m) => LocalModHealthInput(
-            folderName: m.folderName,
-            name: m.name,
-            version: m.version,
-            uniqueId: m.uniqueId,
-            effectiveNexusId:
-                m.nexusId > 0 ? m.nexusId : (resMap[m.folderName] ?? 0),
-            enabled: m.enabled,
-            allUniqueIds: m.probe.allUniqueIds,
-            requiredDependencyUniqueIds: m.probe.requiredDependencyUniqueIds,
-          ),
+          (m) {
+            final isUnkeyedTranslationPack = m.nexusId <= 0 &&
+                audits[m.folderName]?.status ==
+                    LocalChineseStatus.isTranslationPackSelf;
+            return LocalModHealthInput(
+              folderName: m.folderName,
+              name: m.name,
+              version: m.version,
+              uniqueId: m.uniqueId,
+              effectiveNexusId: m.nexusId > 0
+                  ? m.nexusId
+                  : (isUnkeyedTranslationPack ? 0 : (resMap[m.folderName] ?? 0)),
+              manifestNexusId: m.nexusId,
+              updateKeys: m.probe.updateKeys,
+              enabled: m.enabled,
+              allUniqueIds: m.probe.allUniqueIds,
+              requiredDependencyUniqueIds: m.probe.requiredDependencyUniqueIds,
+            );
+          },
         )
         .toList();
   }
 
-  void _applyScannedMods(List<LocalInstalledMod> found) {
+  void _applyScannedMods(
+    List<LocalInstalledMod> found, {
+    bool triggerBackgroundJobs = true,
+  }) {
+    final epoch = ++_scanEpoch;
     found.sort((a, b) {
       if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
+
+    // 1. 立即清理已卸载/已改名模组在所有缓存字典中的残留 key，杜绝任何页面或子筛选残留幽灵条目
+    final byFolder = {for (final m in found) m.folderName: m};
+    final folderSet = byFolder.keys.toSet();
+    _zhNames.removeWhere((k, _) => !folderSet.contains(k));
+    _zhDescs.removeWhere((k, _) => !folderSet.contains(k));
+    _resolvingJump.removeWhere((k) => !folderSet.contains(k));
+
+    // 2. 全量同步重算「缺汉化 / 分类 / 缺前置 / 可更新」全部派生状态
     final auditMap = _computeAuditResults(found);
     final catalog = _computeLocalCatalog(found);
     final depAudit = LocalModHealthService.auditMissingDependencies(
-      _buildHealthInputs(found, resolvedOverride: catalog.resolvedIds),
+      _buildHealthInputs(
+        found,
+        resolvedOverride: catalog.resolvedIds,
+        auditOverride: auditMap,
+      ),
     );
-    // 清理已卸载模组遗留的旧更新角标
-    final folderSet = found.map((e) => e.folderName).toSet();
-    final keptUpdates = Map<String, LocalModUpdateInfo>.from(_availableUpdates)
-      ..removeWhere((k, _) => !folderSet.contains(k));
+    final keptUpdates = <String, LocalModUpdateInfo>{};
+    _availableUpdates.forEach((folder, info) {
+      final mod = byFolder[folder];
+      if (mod == null || !mod.enabled) return;
+      if (!LocalModHealthService.isRemoteVersionNewer(
+        info.remoteVersion,
+        mod.version,
+      )) {
+        return;
+      }
+      keptUpdates[folder] = LocalModUpdateInfo(
+        folderName: info.folderName,
+        nexusId: info.nexusId,
+        localVersion: mod.version,
+        remoteVersion: info.remoteVersion,
+        remoteName: info.remoteName,
+        remoteUpdatedAt: info.remoteUpdatedAt,
+      );
+    });
+
+    // 3. 筛选器防空悬回正：卸载/禁用导致当前选中的状态或分类归 0 时自动退回安全视图
+    int nextFilter = _filterState;
+    if (nextFilter == 4 && keptUpdates.isEmpty) {
+      nextFilter = 0;
+    } else if (nextFilter == 5 && depAudit.isEmpty) {
+      nextFilter = 0;
+    } else if (nextFilter == 2 && !found.any((m) => !m.enabled)) {
+      nextFilter = 0;
+    } else if (nextFilter == 3 &&
+        !found.any(
+          (m) =>
+              m.enabled &&
+              auditMap[m.folderName]?.status ==
+                  LocalChineseStatus.missingChinese,
+        )) {
+      nextFilter = 0;
+    }
+
+    String nextCategory = _selectedCategoryGroupId;
+    if (nextCategory != 'all') {
+      final stillHasCat = found.any((m) {
+        if (nextFilter == 1 && !m.enabled) return false;
+        if (nextFilter == 2 && m.enabled) return false;
+        if (nextFilter == 3 &&
+            (!m.enabled ||
+                auditMap[m.folderName]?.status !=
+                    LocalChineseStatus.missingChinese)) {
+          return false;
+        }
+        if (nextFilter == 4 && !keptUpdates.containsKey(m.folderName)) {
+          return false;
+        }
+        if (nextFilter == 5 && !depAudit.containsKey(m.folderName)) {
+          return false;
+        }
+        return (catalog.categoryGroups[m.folderName] ?? 'misc') == nextCategory;
+      });
+      if (!stillHasCat) {
+        nextCategory = 'all';
+      }
+    }
+
     if (!mounted) return;
     setState(() {
       _mods = found;
@@ -408,17 +528,25 @@ class _LocalModsPageState extends State<LocalModsPage> {
       _modCategoryGroups = catalog.categoryGroups;
       _missingDepEntries = depAudit;
       _availableUpdates = keptUpdates;
+      _filterState = nextFilter;
+      _selectedCategoryGroupId = nextCategory;
       _scanning = false;
     });
-    _backfillRemoteModCategories(found, catalog.resolvedIds);
-    if (widget.settingsService.settings.autoTranslate) {
-      _translateInstalledMods(found);
+    if (triggerBackgroundJobs) {
+      _backfillRemoteModCategories(found, catalog.resolvedIds);
+      if (widget.settingsService.settings.autoTranslate) {
+        _translateInstalledMods(found, epoch);
+      }
     }
   }
 
-  /// 后台并发将本地英文模组名与简介自动翻译为中文（带本地缓存，秒开）
-  Future<void> _translateInstalledMods(List<LocalInstalledMod> list) async {
+  /// 后台并发将本地英文模组名与简介自动翻译为中文（带代际防竞态保护，绝不把已卸载模组写回缓存）
+  Future<void> _translateInstalledMods(
+    List<LocalInstalledMod> list,
+    int epoch,
+  ) async {
     for (final mod in list) {
+      if (epoch != _scanEpoch) return;
       final cachedName = widget.translationService.getCached(mod.name);
       if (cachedName != null && cachedName.isNotEmpty) {
         _zhNames[mod.folderName] = cachedName;
@@ -430,7 +558,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
         }
       }
     }
-    if (mounted) {
+    if (mounted && epoch == _scanEpoch) {
       setState(() {
         _auditResults = _computeAuditResults(_mods);
       });
@@ -439,24 +567,26 @@ class _LocalModsPageState extends State<LocalModsPage> {
     // 批量并发翻译尚未缓存的本地模组
     await Future.wait(
       list.map((mod) async {
+        if (epoch != _scanEpoch) return;
         if (!_zhNames.containsKey(mod.folderName) && mod.name.isNotEmpty) {
           final zh = await widget.translationService.translateToZh(mod.name);
-          if (mounted && zh.isNotEmpty) {
+          if (mounted && epoch == _scanEpoch && zh.isNotEmpty) {
             setState(() => _zhNames[mod.folderName] = zh);
           }
         }
+        if (epoch != _scanEpoch) return;
         if (!_zhDescs.containsKey(mod.folderName) &&
             mod.description.isNotEmpty) {
           final zhD =
               await widget.translationService.translateToZh(mod.description);
-          if (mounted && zhD.isNotEmpty) {
+          if (mounted && epoch == _scanEpoch && zhD.isNotEmpty) {
             setState(() => _zhDescs[mod.folderName] = zhD);
           }
         }
       }),
     );
     // 中文译名齐备后二次精算本地汉化体检与分类归属（方便用中文名交叉识别纯中文独立汉化包与浏览历史）
-    if (mounted && _mods.isNotEmpty) {
+    if (mounted && epoch == _scanEpoch && _mods.isNotEmpty) {
       final catalog = _computeLocalCatalog(_mods);
       setState(() {
         _auditResults = _computeAuditResults(_mods);
@@ -466,10 +596,18 @@ class _LocalModsPageState extends State<LocalModsPage> {
     }
   }
 
-  /// 从 manifest.json 的 UpdateKeys 中提取精确的 Nexus Mod 编号（如 ["Nexus:239"] -> 239）
+  /// 从 manifest.json 的 UpdateKeys 中提取精确的 Nexus Mod 编号（如 ["Nexus:239"] -> 239，大小写不敏感）
   int _extractNexusId(Map<String, dynamic>? manifest) {
     if (manifest == null) return 0;
-    final keys = manifest['UpdateKeys'];
+    dynamic keys = manifest['UpdateKeys'];
+    if (keys == null) {
+      for (final e in manifest.entries) {
+        if (e.key.toLowerCase() == 'updatekeys') {
+          keys = e.value;
+          break;
+        }
+      }
+    }
     if (keys is! List) return 0;
     final reg = RegExp(r'nexus\s*:\s*(\d+)', caseSensitive: false);
     for (final k in keys) {
@@ -481,28 +619,63 @@ class _LocalModsPageState extends State<LocalModsPage> {
     return 0;
   }
 
-  /// 一键检查全部本地模组在 N 网是否有新版本
+  /// 一键检查全部本地模组是否有真实新版本（SMAPI 官方权威接口 + N 网批量版本 + 真实在架文件列表三重精准防误报校验）
   Future<void> _checkAllModUpdates() async {
     if (_checkingUpdates || _mods.isEmpty) return;
     final messenger = ScaffoldMessenger.of(context);
     final inputs = _buildHealthInputs(_mods);
-    final checkableIds = inputs
-        .map((e) => e.effectiveNexusId)
+    // 仅将 manifest.json 中明确声明 UpdateKeys 的精确 Nexus ID 交给 N 网查版本，杜绝模糊猜 ID 带来的可选包/子包假更新
+    final checkableNexusIds = inputs
+        .map((e) => e.authoritativeNexusId)
         .where((id) => id > 0)
         .toSet()
         .toList();
-    if (checkableIds.isEmpty) {
+    final hasAnyUid = inputs.any((e) => e.uniqueId.trim().isNotEmpty);
+    if (checkableNexusIds.isEmpty && !hasAnyUid) {
       messenger.showSnackBar(
-        const SnackBar(content: Text('当前本地模组均未携带 N 网编号，无法批量查更新。')),
+        const SnackBar(content: Text('当前本地模组均未携带 UpdateKeys 或 UniqueID，无法查更新。')),
       );
       return;
     }
 
     setState(() => _checkingUpdates = true);
     try {
-      final briefs =
-          await widget.apiService.fetchModVersionsByIds(checkableIds);
+      // 阶段 1：并发请求 SMAPI 官方权威更新检测接口 + N 网官方批量接口
+      final smapiFuture = widget.apiService.fetchSmapiOfficialUpdates(inputs);
+      final nexusFuture = checkableNexusIds.isNotEmpty
+          ? widget.apiService.fetchModVersionsByIds(checkableNexusIds)
+          : Future.value(
+              const <int,
+                  ({
+                    int modId,
+                    String name,
+                    String version,
+                    String categoryName,
+                    DateTime? updatedAt,
+                  })>{},
+            );
+
+      final smapiOfficial = await smapiFuture;
+      Map<
+          int,
+          ({
+            int modId,
+            String name,
+            String version,
+            String categoryName,
+            DateTime? updatedAt,
+          })> briefs = const {};
+      Object? nexusError;
+      try {
+        briefs = await nexusFuture;
+      } catch (e) {
+        nexusError = e;
+      }
       if (!mounted) return;
+      if (briefs.isEmpty && smapiOfficial.isEmpty && nexusError != null) {
+        throw nexusError;
+      }
+
       // 顺便把拉回的官方分类写入缓存，进一步提升本地分类准确度
       final catMap = <int, String>{};
       briefs.forEach((id, info) {
@@ -512,27 +685,81 @@ class _LocalModsPageState extends State<LocalModsPage> {
         await widget.settingsService.cacheModCategories(catMap);
       }
 
-      final updates = LocalModHealthService.computeAvailableUpdates(
+      // 阶段 2：综合 SMAPI 官方结论 + 同 Nexus ID 兄弟包/可选补丁消歧计算候选可更新列表
+      final candidateUpdates = LocalModHealthService.computeAvailableUpdates(
         localMods: inputs,
         remoteBriefs: briefs,
+        smapiOfficialResults: smapiOfficial,
       );
-      if (!mounted) return;
+
+      // 阶段 3：对少量疑似可更新的候选，二次核验 N 网真实在架文件列表（modFiles），
+      // 彻底剔除「网页标称版本 != 主文件版本」和「手机版/可选补丁早已是该分支最新」的假警报
+      Map<String, LocalModUpdateInfo> updates = candidateUpdates;
+      if (candidateUpdates.isNotEmpty) {
+        final candNexusIds = candidateUpdates.values
+            .map((e) => e.nexusId)
+            .where((id) => id > 0)
+            .toSet()
+            .toList();
+        final filesByModId = <int, List<ModFile>>{};
+        // 每次最多并发 6 个，避免触发 N 网限流
+        for (int i = 0; i < candNexusIds.length; i += 6) {
+          final slice = candNexusIds.sublist(
+            i,
+            (i + 6) > candNexusIds.length ? candNexusIds.length : i + 6,
+          );
+          await Future.wait(
+            slice.map((nid) async {
+              try {
+                filesByModId[nid] = await widget.apiService.fetchModFiles(nid);
+              } catch (_) {}
+            }),
+          );
+        }
+        if (!mounted) return;
+        updates = LocalModHealthService.verifyUpdatesAgainstModFiles(
+          candidates: candidateUpdates,
+          modsByFolder: {for (final e in inputs) e.folderName: e},
+          modFilesByNexusId: filesByModId,
+        );
+      }
+
+      // 写回前再按当前实时 _mods 过滤一次，避免查更新网络请求期间刚卸载/禁用的模组被脏写回来
+      final liveByFolder = {for (final m in _mods) m.folderName: m};
+      final filteredUpdates = <String, LocalModUpdateInfo>{};
+      updates.forEach((folder, info) {
+        final liveMod = liveByFolder[folder];
+        if (liveMod == null || !liveMod.enabled) return;
+        if (!LocalModHealthService.isRemoteVersionNewer(
+          info.remoteVersion,
+          liveMod.version,
+        )) {
+          return;
+        }
+        filteredUpdates[folder] = info;
+      });
+
       final catalog = _computeLocalCatalog(_mods);
       setState(() {
-        _availableUpdates = updates;
+        _availableUpdates = filteredUpdates;
         _resolvedNexusIds = catalog.resolvedIds;
         _modCategoryGroups = catalog.categoryGroups;
         _checkingUpdates = false;
-        if (updates.isNotEmpty) {
+        if (filteredUpdates.isNotEmpty) {
           _filterState = 4; // 自动切到「可更新」视图方便逐个处理
+        } else if (_filterState == 4) {
+          _filterState = 0;
         }
       });
 
-      if (updates.isEmpty) {
+      final checkedCount = smapiOfficial.isNotEmpty
+          ? inputs.where((e) => e.uniqueId.trim().isNotEmpty).length
+          : checkableNexusIds.length;
+      if (filteredUpdates.isEmpty) {
         messenger.showSnackBar(
           SnackBar(
             content: Text(
-              '已核对 ${checkableIds.length} 个已关联 N 网的模组，全部已是最新版本！',
+              '已精准核对 $checkedCount 个模组，全部已是最新版本！',
             ),
           ),
         );
@@ -540,7 +767,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
         messenger.showSnackBar(
           SnackBar(
             content: Text(
-              '检测完成：发现 ${updates.length} 个模组有新版本！点击对应卡片即可前往原 MOD 下载更新。',
+              '检测完成：确认有 ${filteredUpdates.length} 个模组存在新版本！点击对应卡片即可前往原 MOD 下载更新。',
             ),
           ),
         );
@@ -597,15 +824,20 @@ class _LocalModsPageState extends State<LocalModsPage> {
 
   /// 打开「本地模组缺失前置一键体检」弹窗
   Future<void> _openMissingDepsSheet() async {
-    final list = _missingDepEntries.values.toList()
-      ..sort((a, b) => a.modName.toLowerCase().compareTo(b.modName.toLowerCase()));
+    List<ModDependencyAuditEntry> latestEntries() =>
+        _missingDepEntries.values.toList()
+          ..sort(
+            (a, b) => a.modName.toLowerCase().compareTo(b.modName.toLowerCase()),
+          );
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => MissingDepsAuditSheet(
-        entries: list,
-        zhNames: _zhNames,
+        entries: latestEntries(),
+        zhNames: Map<String, String>.from(_zhNames),
+        getLatestEntries: latestEntries,
+        getLatestZhNames: () => Map<String, String>.from(_zhNames),
         onEnableDisabledMod: _toggleModByFolderName,
         onOpenOrSearchDependency: (issue) => _searchAndJumpByKeywordOrId(
           issue.requiredUniqueId,
@@ -615,7 +847,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
-  /// 打开「SMAPI 红字崩溃急救箱」弹窗
+  /// 打开「SMAPI 红字崩溃急救箱」弹窗（动态读取当前实时硬盘模组，自动滤除已卸载/已禁用历史报错）
   Future<void> _openSmapiLogDoctorSheet() async {
     await showModalBottomSheet<void>(
       context: context,
@@ -625,6 +857,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
         modsDir: _currentModsDir,
         useAndroidShizuku: _useShizuku,
         installedMods: _buildHealthInputs(_mods),
+        getLatestInstalledMods: () => _buildHealthInputs(_mods),
+        hasLocalModsSnapshot: true,
         onDisableLocalMod: _toggleModByFolderName,
         onSearchOrOpenMod: _searchAndJumpByKeywordOrId,
       ),
@@ -640,9 +874,15 @@ class _LocalModsPageState extends State<LocalModsPage> {
       builder: (_) => ModProfilesSheet(
         settingsService: widget.settingsService,
         currentMods: _buildHealthInputs(_mods),
+        getLatestCurrentMods: () => _buildHealthInputs(_mods),
         modsDir: _currentModsDir,
         useAndroidShizuku: _useShizuku,
-        onAppliedSwitch: _refreshAll,
+        onAppliedSwitch: () async {
+          await _refreshAll();
+          await _runWithoutSelfRefresh(() async {
+            widget.settingsService.notifyLocalModsMutated();
+          });
+        },
       ),
     );
   }
@@ -946,6 +1186,9 @@ class _LocalModsPageState extends State<LocalModsPage> {
         await Directory(mod.dirPath).rename(p.join(parent, newFolderName));
       }
       await _refreshAll();
+      await _runWithoutSelfRefresh(() async {
+        widget.settingsService.notifyLocalModsMutated();
+      });
       messenger.showSnackBar(
         SnackBar(
           content: Text(mod.enabled ? '已禁用：${mod.name}' : '已启用：${mod.name}'),
@@ -978,13 +1221,39 @@ class _LocalModsPageState extends State<LocalModsPage> {
 
     try {
       if (Platform.isAndroid && _shizukuStatus == ShizukuStatus.ready) {
-        await AndroidStorageService.shizukuDeleteMod(
+        final ok = await AndroidStorageService.shizukuDeleteMod(
           _effectiveAndroidModsDir,
           mod.folderName,
         );
+        if (!ok) {
+          throw Exception('Shizuku 删除目录失败，请确认 Shizuku 正在运行且游戏已关闭');
+        }
       } else {
-        await Directory(mod.dirPath).delete(recursive: true);
+        final dir = Directory(mod.dirPath);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
       }
+
+      // 0 毫秒乐观清除：立刻从全部筛选标签（已启用/缺前置/缺汉化/可更新/分类）与工具箱计数中彻底剔除
+      final effectiveNexusId = mod.nexusId > 0
+          ? mod.nexusId
+          : (_resolvedNexusIds[mod.folderName] ?? 0);
+      final remaining =
+          _mods.where((m) => m.folderName != mod.folderName).toList();
+      _applyScannedMods(remaining, triggerBackgroundJobs: false);
+
+      // 同步复位「下载管理」与「MOD 详情页」的已安装状态，避免跨页面残留
+      await _runWithoutSelfRefresh(() async {
+        await widget.settingsService.markUninstalledForMod(
+          nexusId: effectiveNexusId,
+          modName: LocalModCatalogService.extractOriginalEnglishName(mod.name),
+          folderName: mod.folderName,
+        );
+        widget.settingsService.notifyLocalModsMutated();
+      });
+
+      // 后台再完整重扫一次硬盘目录对齐最终真态
       await _refreshAll();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1035,6 +1304,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
         } catch (_) {}
       }
     }
+    _applyScannedMods(<LocalInstalledMod>[], triggerBackgroundJobs: false);
+    await _runWithoutSelfRefresh(() async {
+      await widget.settingsService.markAllUninstalled();
+      widget.settingsService.notifyLocalModsMutated();
+    });
     await _refreshAll();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

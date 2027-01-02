@@ -5,9 +5,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../main.dart';
 import '../../models/mod_models.dart';
-import '../../services/app_update_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
+import '../../services/local_mod_health_service.dart';
 import '../../services/mod_conflict_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/mod_localization_service.dart';
@@ -3061,7 +3061,7 @@ class _ModDetailPageState extends State<ModDetailPage> {
             RequirementInstallState.installed &&
         selfMatch.installedVersion != null &&
         mod.version.isNotEmpty &&
-        AppUpdateService.isVersionNewer(
+        LocalModHealthService.isRemoteVersionNewer(
           mod.version,
           selfMatch.installedVersion!,
         );

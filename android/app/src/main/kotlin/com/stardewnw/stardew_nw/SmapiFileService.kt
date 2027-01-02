@@ -39,21 +39,36 @@ class SmapiFileService : ISmapiFileService.Stub {
         for (child in children) {
             if (!child.isDirectory) continue
             val folderName = child.name
+            // 跳过内部回收隔离目录（SMAPI 同样忽略一切 "." 开头文件夹）
+            if (folderName.startsWith(".stardewnw_deleted_") ||
+                folderName.startsWith(".stardewnw_staging_") ||
+                folderName == ".stardewnw_trash"
+            ) {
+                // 顺手尝试清理残余
+                try { child.deleteRecursively() } catch (_: Exception) {}
+                continue
+            }
             val enabled = !folderName.startsWith(".")
             val manifest = findManifest(child, 0)
             val obj = JSONObject()
             obj.put("dirPath", child.absolutePath)
             obj.put("folderName", folderName)
+            val mName = optManifestStringCi(manifest, "Name")
+            val mVer = parseManifestVersionCi(manifest)
+            val mAuthor = optManifestStringCi(manifest, "Author")
+            val mDesc = optManifestStringCi(manifest, "Description")
+            val mUid = optManifestStringCi(manifest, "UniqueID")
             obj.put(
                 "name",
-                manifest?.optString("Name")?.takeIf { it.isNotBlank() }
+                mName.takeIf { it.isNotBlank() }
                     ?: if (enabled) folderName else folderName.removePrefix(".")
             )
-            obj.put("version", manifest?.optString("Version")?.takeIf { it.isNotBlank() } ?: "-")
-            obj.put("author", manifest?.optString("Author")?.takeIf { it.isNotBlank() } ?: "未知作者")
-            obj.put("description", manifest?.optString("Description") ?: "")
-            obj.put("uniqueId", manifest?.optString("UniqueID") ?: "")
+            obj.put("version", mVer.takeIf { it.isNotBlank() } ?: "-")
+            obj.put("author", mAuthor.takeIf { it.isNotBlank() } ?: "未知作者")
+            obj.put("description", mDesc)
+            obj.put("uniqueId", mUid)
             obj.put("nexusId", extractNexusId(manifest))
+            obj.put("updateKeys", extractUpdateKeysJsonArray(manifest))
             obj.put("enabled", enabled)
             // 同步采集本地 i18n、多子 manifest UniqueID、HasMod 与 content.json 汉化特征
             attachLocalizationProbe(child, obj)
@@ -79,9 +94,73 @@ class SmapiFileService : ISmapiFileService.Stub {
 
     override fun deleteMod(modsDirPath: String?, folderName: String?): Boolean {
         if (modsDirPath.isNullOrBlank() || folderName.isNullOrBlank()) return false
-        val target = File(modsDirPath, folderName)
-        if (!target.exists()) return false
-        return target.deleteRecursively()
+        if (folderName.contains("/") || folderName.contains("\\") || folderName == "." || folderName == "..") {
+            return false
+        }
+        val baseDir = File(modsDirPath)
+        val target = File(baseDir, folderName)
+        if (!target.exists()) return true
+        val canonicalBase = try { baseDir.canonicalPath } catch (_: Exception) { return false }
+        val canonicalTarget = try { target.canonicalPath } catch (_: Exception) { return false }
+        if (!canonicalTarget.startsWith(canonicalBase + File.separator)) return false
+
+        // 1. 第一级：直接放开权限并用 Java + 原生 rm -rf（直接传参，不经 sh -c 避免 [FTM]/空格/$ 等元字符问题）物理删除
+        fixPermissionsRecursive(target)
+        try {
+            Runtime.getRuntime().exec(arrayOf("chmod", "-R", "777", target.absolutePath)).waitFor()
+        } catch (_: Exception) {}
+        target.deleteRecursively()
+        if (!target.exists()) return true
+
+        try {
+            Runtime.getRuntime().exec(arrayOf("rm", "-rf", target.absolutePath)).waitFor()
+        } catch (_: Exception) {}
+        if (!target.exists()) return true
+
+        // 2. 第二级：Android 14/15 跨 UID 子目录锁死（例如 SMAPI 自建的 FTM/data、Smartphone 缓存目录，UID 2000 无子目录写权限）
+        //    利用 POSIX rename 移出 Mods/ 目录至同卷回收区，再尽力清理（移出 Mods/ 后 SMAPI 与本软件均彻底不可见）
+        val ts = System.currentTimeMillis()
+        val safeLeaf = folderName.trimStart('.').replace(Regex("[<>:\"/\\\\|?*]"), "_").ifBlank { "mod" }
+        val trashCandidates = listOfNotNull(
+            baseDir.parentFile?.let { File(it, ".stardewnw_trash") },
+            File("/storage/emulated/0/Android/data/com.stardewnw.stardew_nw/files/.stardewnw_trash")
+        )
+        for (trashDir in trashCandidates) {
+            try {
+                if (!trashDir.exists()) trashDir.mkdirs()
+                if (trashDir.exists() && trashDir.isDirectory) {
+                    val moved = File(trashDir, "${safeLeaf}_$ts")
+                    if (target.renameTo(moved) || !target.exists()) {
+                        try {
+                            Runtime.getRuntime().exec(arrayOf("rm", "-rf", moved.absolutePath)).waitFor()
+                        } catch (_: Exception) {}
+                        return true
+                    }
+                    // 也尝试用 mv 命令做跨目录原子移动
+                    try {
+                        Runtime.getRuntime().exec(arrayOf("mv", "-f", target.absolutePath, moved.absolutePath)).waitFor()
+                    } catch (_: Exception) {}
+                    if (!target.exists()) {
+                        try {
+                            Runtime.getRuntime().exec(arrayOf("rm", "-rf", moved.absolutePath)).waitFor()
+                        } catch (_: Exception) {}
+                        return true
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 3. 第三级（终极兜底）：若连顶层文件夹本身也是 SMAPI App 自建跨 UID 导致跨父目录 mv 被拒，
+        //    则在同父目录 Mods/ 内原子改名为 ".stardewnw_deleted_<ts>_<name>"（仅需 Mods/ 父目录写权限，100% 成功；
+        //    因为以 "." 开头 SMAPI 官方严格忽略不加载，且本软件自动隐藏不再显示！）
+        val quarantined = File(baseDir, ".stardewnw_deleted_${ts}_$safeLeaf")
+        if (target.renameTo(quarantined)) {
+            return true
+        }
+        try {
+            Runtime.getRuntime().exec(arrayOf("mv", "-f", target.absolutePath, quarantined.absolutePath)).waitFor()
+        } catch (_: Exception) {}
+        return !target.exists()
     }
 
     override fun clearAllMods(modsDirPath: String?): Int {
@@ -90,7 +169,18 @@ class SmapiFileService : ISmapiFileService.Stub {
         if (!dir.exists() || !dir.isDirectory) return 0
         var count = 0
         for (child in dir.listFiles() ?: emptyArray()) {
-            if (child.isDirectory && child.deleteRecursively()) {
+            if (!child.isDirectory) continue
+            val n = child.name
+            if (n.startsWith(".stardewnw_deleted_") ||
+                n.startsWith(".stardewnw_staging_") ||
+                n == ".stardewnw_trash"
+            ) {
+                try {
+                    Runtime.getRuntime().exec(arrayOf("rm", "-rf", child.absolutePath)).waitFor()
+                } catch (_: Exception) {}
+                continue
+            }
+            if (deleteMod(modsDirPath, n)) {
                 count++
             }
         }
@@ -321,6 +411,8 @@ class SmapiFileService : ISmapiFileService.Stub {
         if (!baseModsDir.exists()) baseModsDir.mkdirs()
         val stagingDir = File(stagingDirPath)
         if (!stagingDir.exists() || !stagingDir.isDirectory) return -2
+        val rootChildren = stagingDir.listFiles() ?: return -3
+        if (rootChildren.isEmpty()) return -4
 
         val canonicalStaging = stagingDir.canonicalPath
         val modRoots = mutableListOf<File>()
@@ -340,8 +432,9 @@ class SmapiFileService : ISmapiFileService.Stub {
                 }
                 copiedFileCount += copyDirRecursive(modDir, File(baseModsDir, destFolderName))
             }
-        } else {
-            val topEntries = (stagingDir.listFiles() ?: emptyArray())
+        }
+        if (copiedFileCount == 0) {
+            val topEntries = rootChildren
                 .filter { !it.name.equals("__MACOSX", ignoreCase = true) }
             if (topEntries.size == 1 && topEntries[0].isDirectory) {
                 copiedFileCount += copyDirRecursive(
@@ -622,13 +715,16 @@ class SmapiFileService : ISmapiFileService.Stub {
     }
 
     private fun collectModRoots(dir: File, out: MutableList<File>) {
-        val manifest = File(dir, "manifest.json")
-        if (manifest.exists() && manifest.isFile) {
+        val children = dir.listFiles() ?: return
+        val hasManifest = children.any {
+            it.isFile && it.name.equals("manifest.json", ignoreCase = true)
+        }
+        if (hasManifest) {
             out.add(dir)
             return
         }
-        for (child in dir.listFiles() ?: emptyArray()) {
-            if (child.isDirectory) {
+        for (child in children) {
+            if (child.isDirectory && !child.name.equals("__MACOSX", ignoreCase = true)) {
                 collectModRoots(child, out)
             }
         }
@@ -665,10 +761,88 @@ class SmapiFileService : ISmapiFileService.Stub {
         }
     }
 
+    private fun optManifestStringCi(obj: JSONObject?, key: String): String {
+        if (obj == null) return ""
+        if (obj.has(key)) return obj.optString(key, "").trim()
+        val it = obj.keys()
+        while (it.hasNext()) {
+            val k = it.next()
+            if (k.equals(key, ignoreCase = true)) return obj.optString(k, "").trim()
+        }
+        return ""
+    }
+
+    /**
+     * 规范解析 SMAPI manifest.json 的 Version 字段：
+     * 兼容标准字符串 `"1.2.3"` 以及旧式对象结构 `{"MajorVersion":1,"MinorVersion":2,"PatchVersion":3,"PrereleaseTag":"beta.1"}`。
+     */
+    private fun parseManifestVersionCi(manifest: JSONObject?): String {
+        if (manifest == null) return ""
+        var raw: Any? = null
+        if (manifest.has("Version")) {
+            raw = manifest.opt("Version")
+        } else {
+            val it = manifest.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                if (k.equals("Version", ignoreCase = true)) {
+                    raw = manifest.opt(k)
+                    break
+                }
+            }
+        }
+        if (raw == null || raw == JSONObject.NULL) return ""
+        if (raw is JSONObject) {
+            fun readIntCi(k: String): Int {
+                if (raw.has(k)) return raw.optInt(k, 0)
+                val it = raw.keys()
+                while (it.hasNext()) {
+                    val key = it.next()
+                    if (key.equals(k, ignoreCase = true)) return raw.optInt(key, 0)
+                }
+                return 0
+            }
+            val major = readIntCi("MajorVersion")
+            val minor = readIntCi("MinorVersion")
+            val patch = readIntCi("PatchVersion")
+            val pre = optManifestStringCi(raw, "PrereleaseTag")
+            val core = "$major.$minor.$patch"
+            return if (pre.isNotEmpty()) "$core-$pre" else core
+        }
+        return raw.toString().trim()
+    }
+
+    private fun extractUpdateKeysJsonArray(manifest: JSONObject?): JSONArray {
+        val out = JSONArray()
+        if (manifest == null) return out
+        var keys = manifest.optJSONArray("UpdateKeys")
+        if (keys == null) {
+            val it = manifest.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                if (k.equals("UpdateKeys", ignoreCase = true)) {
+                    keys = manifest.optJSONArray(k)
+                    break
+                }
+            }
+        }
+        if (keys == null) return out
+        for (i in 0 until keys.length()) {
+            val s = keys.optString(i, "").trim()
+            if (s.isNotEmpty()) out.put(s)
+        }
+        return out
+    }
+
     private fun findManifest(dir: File, depth: Int): JSONObject? {
         val direct = File(dir, "manifest.json")
         if (direct.exists() && direct.isFile) {
             return parseManifest(direct)
+        }
+        for (item in dir.listFiles() ?: emptyArray()) {
+            if (item.isFile && item.name.equals("manifest.json", ignoreCase = true)) {
+                return parseManifest(item)
+            }
         }
         if (depth >= 1) return null
         for (sub in dir.listFiles() ?: emptyArray()) {
@@ -682,7 +856,18 @@ class SmapiFileService : ISmapiFileService.Stub {
 
     private fun extractNexusId(manifest: JSONObject?): Int {
         if (manifest == null) return 0
-        val keys = manifest.optJSONArray("UpdateKeys") ?: return 0
+        var keys = manifest.optJSONArray("UpdateKeys")
+        if (keys == null) {
+            val it = manifest.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                if (k.equals("UpdateKeys", ignoreCase = true)) {
+                    keys = manifest.optJSONArray(k)
+                    break
+                }
+            }
+        }
+        if (keys == null) return 0
         val reg = Regex("nexus\\s*:\\s*(\\d+)", RegexOption.IGNORE_CASE)
         for (i in 0 until keys.length()) {
             val item = keys.optString(i)
@@ -727,6 +912,7 @@ class SmapiFileService : ISmapiFileService.Stub {
         val reqDepSeenLower = hashSetOf<String>()
         val allUids = linkedSetOf<String>()
         val uidSeenLower = hashSetOf<String>()
+        val uniqueIdSubdirs = linkedMapOf<String, String>()
         var hasContentJson = false
         var contentHasZh = false
         var contentHasTextKeys = false
@@ -771,10 +957,15 @@ class SmapiFileService : ISmapiFileService.Stub {
             }
         }
 
-        fun addSelfUid(raw: String?) {
+        fun addSelfUid(raw: String?, subdirRel: String = "") {
             val u = raw?.trim() ?: return
-            if (u.isNotEmpty() && uidSeenLower.add(u.lowercase())) {
+            if (u.isEmpty()) return
+            val lower = u.lowercase()
+            if (uidSeenLower.add(lower)) {
                 allUids.add(u)
+            }
+            if (!uniqueIdSubdirs.containsKey(lower)) {
+                uniqueIdSubdirs[lower] = subdirRel
             }
         }
 
@@ -900,7 +1091,10 @@ class SmapiFileService : ISmapiFileService.Stub {
                                 return true
                             }
 
-                            addSelfUid(optStringCi(mObj, "UniqueID"))
+                            val manifestRel = relOf(item)
+                            val slashIdx = manifestRel.lastIndexOf('/')
+                            val subdirRel = if (slashIdx > 0) manifestRel.substring(0, slashIdx) else ""
+                            addSelfUid(optStringCi(mObj, "UniqueID"), subdirRel)
                             optObjCi(mObj, "ContentPackFor")?.let {
                                 addDepUid(optStringCi(it, "UniqueID"), required = true)
                             }
@@ -979,6 +1173,9 @@ class SmapiFileService : ISmapiFileService.Stub {
         val allUidArr = JSONArray()
         for (u in allUids) allUidArr.put(u)
         outObj.put("allUniqueIds", allUidArr)
+        val uidSubdirsObj = JSONObject()
+        for ((k, v) in uniqueIdSubdirs) uidSubdirsObj.put(k, v)
+        outObj.put("uniqueIdSubdirs", uidSubdirsObj)
         outObj.put("hasContentJson", hasContentJson)
         outObj.put("contentHasChinese", contentHasZh)
         outObj.put("contentHasTextKeys", contentHasTextKeys)

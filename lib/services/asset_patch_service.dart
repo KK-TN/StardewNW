@@ -3,7 +3,9 @@ import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'android_storage_service.dart';
+import 'mod_export_service.dart';
 
 /// 压缩包内的单个补丁资源条目
 class PatchZipEntry {
@@ -33,9 +35,11 @@ class ZipPatchInspection {
     required this.isAssetPatch,
     required this.hasManifest,
     required this.patchEntries,
+    this.isPortraiturePack = false,
+    this.isXnbGameContentPatch = false,
   });
 
-  /// true 表示压缩包不含 manifest.json 且包含图片/贴图/数据等资源文件（属于纯覆盖补丁）
+  /// true 表示压缩包不含 manifest.json 且包含图片/贴图/数据等资源文件（属于纯覆盖补丁或 Portraiture 肖像包）
   final bool isAssetPatch;
 
   /// 是否检测到标准 SMAPI manifest.json
@@ -43,6 +47,12 @@ class ZipPatchInspection {
 
   /// 补丁包内可覆盖的资源文件清单
   final List<PatchZipEntry> patchEntries;
+
+  /// true 表示该无 manifest.json 的纯 PNG 压缩包含有多位星露谷 NPC 角色肖像（典型 Portraiture #999 高清立绘包，应装入 Portraiture/Portraits/<子目录>/）
+  final bool isPortraiturePack;
+
+  /// true 表示该压缩包主体为 .xnb 原版游戏 Content 替换文件（不能直接放入 Mods 根目录）
+  final bool isXnbGameContentPatch;
 }
 
 /// 单条文件覆盖映射：补丁包内条目 -> 目标 MOD 内部相对路径
@@ -182,6 +192,56 @@ class AssetPatchService {
     'i18n',
   };
 
+  /// 星露谷原版主要 NPC 英文角色名（用于精准识别 Portraiture #999 专用的无 manifest.json 高清纯 PNG 立绘肖像包）
+  static const Set<String> _stardewNpcPortraitNames = {
+    'abigail',
+    'alex',
+    'birdie',
+    'bouncer',
+    'caroline',
+    'clint',
+    'demetrius',
+    'dwarf',
+    'elliott',
+    'emily',
+    'evelyn',
+    'fizz',
+    'george',
+    'gil',
+    'governor',
+    'grandpa',
+    'gunther',
+    'gus',
+    'haley',
+    'harvey',
+    'henchman',
+    'jas',
+    'jodi',
+    'kent',
+    'krobus',
+    'leah',
+    'leo',
+    'lewis',
+    'linus',
+    'marlon',
+    'marnie',
+    'maru',
+    'morris',
+    'mrqi',
+    'pam',
+    'penny',
+    'pierre',
+    'professor snail',
+    'robin',
+    'sam',
+    'sandy',
+    'sebastian',
+    'shane',
+    'vincent',
+    'willy',
+    'wizard',
+  };
+
   /// 全格式统一解包到暂存目录：
   /// 完整支持 `.zip`、`.rar`（含 RAR4 & RAR5）、`.7z`！
   /// - `.zip` 优先使用纯 Dart ZipDecoder 秒解；
@@ -195,11 +255,30 @@ class AssetPatchService {
       throw Exception('找不到压缩包文件：$archivePath');
     }
 
-    // 建在压缩包同级目录下（Android 端保证与下载包同目录，Shizuku 进程 100% 可无障碍读取）
+    // Android 端严禁把暂存目录建在 file.parent.path！
+    // 因为通过「导入本地包」(FilePicker) 选中的外部压缩包会被系统拷贝到 App 内部私有沙盒
+    // `/data/user/0/<pkg>/cache/file_picker/`，Shizuku (UID 2000) 受 SELinux 隔离完全无法读取！
+    // 统一落到外部存储共享暂存目录 `/storage/emulated/0/Android/data/<pkg>/files/StardewNW_Staging/`，
+    // 确保 App 主进程与 Shizuku 进程 100% 无障碍互通。
+    Directory stagingParent;
+    if (Platform.isAndroid) {
+      final extDir = await getExternalStorageDirectory();
+      if (extDir != null) {
+        stagingParent = Directory(p.join(extDir.path, 'StardewNW_Staging'));
+      } else {
+        stagingParent = file.parent;
+      }
+    } else {
+      stagingParent = file.parent;
+    }
+    if (!await stagingParent.exists()) {
+      await stagingParent.create(recursive: true);
+    }
+
     final stagingDir = Directory(
       p.join(
-        file.parent.path,
-        '.stardewnw_unpack_${DateTime.now().millisecondsSinceEpoch}',
+        stagingParent.path,
+        'unpack_${DateTime.now().millisecondsSinceEpoch}',
       ),
     );
     if (await stagingDir.exists()) {
@@ -208,11 +287,16 @@ class AssetPatchService {
     await stagingDir.create(recursive: true);
 
     final lowerPath = archivePath.toLowerCase();
+    // 通过文件头魔数识别真实压缩包格式（彻底解决新版 N 网 CDN 无扩展名 UUID 文件跳错解包引擎的问题！）
+    final detectedExt = await ModExportService.detectArchiveExtensionFromFile(
+      archivePath,
+      fallbackName: archivePath,
+    );
     bool extracted = false;
     String? lastError;
 
-    // 1. 若后缀为 .zip，优先用纯 Dart ZipDecoder 解包（速度最快、零外部依赖）
-    if (lowerPath.endsWith('.zip')) {
+    // 1. 只要文件头魔数是 ZIP（PK\x03\x04）或后缀为 .zip，优先走纯 Dart ZipDecoder 秒解
+    if (detectedExt == '.zip' || lowerPath.endsWith('.zip')) {
       try {
         final count = await _extractZipWithDart(file, stagingDir);
         if (count > 0) extracted = true;
@@ -492,12 +576,29 @@ class AssetPatchService {
     }
 
     final patchEntries = <PatchZipEntry>[];
+    int pngCount = 0;
+    int xnbCount = 0;
+    final matchedNpcPortraits = <String>{};
     for (int i = 0; i < validFiles.length; i++) {
       final f = validFiles[i];
       final rel = strippedPaths[i];
       final base = p.posix.basename(rel);
       final ext = p.posix.extension(base).toLowerCase();
       if (!_resourceExtensions.contains(ext)) continue;
+
+      if (ext == '.png') {
+        pngCount++;
+        final stem = p.posix
+            .basenameWithoutExtension(base)
+            .toLowerCase()
+            .replaceFirst(RegExp(r'_(?:beach|winter|summer|spring|fall|flower|wedding|festival|sp|su|fa|wi|hd).*$'), '')
+            .replaceAll(RegExp(r'[^a-z]'), '');
+        if (_stardewNpcPortraitNames.contains(stem)) {
+          matchedNpcPortraits.add(stem);
+        }
+      } else if (ext == '.xnb') {
+        xnbCount++;
+      }
 
       patchEntries.add(
         PatchZipEntry(
@@ -509,11 +610,48 @@ class AssetPatchService {
       );
     }
 
+    // 判定是否为 Portraiture (#999) 专用高清纯 PNG 肖像包（含 >= 3 位星露谷 NPC 肖像 PNG 且主体为 PNG）
+    final isPortraiturePack = patchEntries.isNotEmpty &&
+        xnbCount == 0 &&
+        pngCount >= 3 &&
+        matchedNpcPortraits.length >= 3 &&
+        pngCount >= (patchEntries.length * 0.7);
+    final isXnbPatch = patchEntries.isNotEmpty && xnbCount == patchEntries.length;
+
     return ZipPatchInspection(
       isAssetPatch: patchEntries.isNotEmpty,
       hasManifest: false,
       patchEntries: patchEntries,
+      isPortraiturePack: isPortraiturePack,
+      isXnbGameContentPatch: isXnbPatch,
     );
+  }
+
+  /// 为 Portraiture (#999) 高清纯 PNG 立绘包构造精准安装映射：
+  /// 统一写入 `Portraits/<安全立绘包名>/<相对路径>`（剥离多余的 Portraits/ 前缀，避免套娃 Portraits/Portraits/...）。
+  static List<PatchFileMapping> buildPortraitureInstallMappings({
+    required ZipPatchInspection inspection,
+    required String packFolderName,
+  }) {
+    final safePack = packFolderName
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final folder = safePack.isNotEmpty ? safePack : 'CustomPortraits';
+    return inspection.patchEntries.map((e) {
+      var rel = e.normalizedRelPath
+          .replaceAll('\\', '/')
+          .replaceFirst(RegExp(r'^/+'), '');
+      if (rel.toLowerCase().startsWith('portraits/')) {
+        rel = rel.substring('portraits/'.length);
+      }
+      return PatchFileMapping(
+        zipEntryPath: e.rawEntryPath,
+        fileName: e.fileName,
+        targetRelPath: 'Portraits/$folder/$rel',
+        exactSubpathMatch: true,
+      );
+    }).toList();
   }
 
   /// 扫描暂存目录中所有包含 `manifest.json` 的子 MOD 包（供同 UniqueID 覆写式汉化/覆盖更新检测）
@@ -526,8 +664,20 @@ class AssetPatchService {
 
     Future<void> findRoots(Directory dir, int depth) async {
       if (depth > 5) return;
-      final manifestFile = File(p.join(dir.path, 'manifest.json'));
-      if (await manifestFile.exists()) {
+      File? manifestFile;
+      final directManifest = File(p.join(dir.path, 'manifest.json'));
+      if (await directManifest.exists()) {
+        manifestFile = directManifest;
+      } else {
+        await for (final child in dir.list(followLinks: false)) {
+          if (child is File &&
+              p.basename(child.path).toLowerCase() == 'manifest.json') {
+            manifestFile = child;
+            break;
+          }
+        }
+      }
+      if (manifestFile != null) {
         final parsed = await _tryParseManifest(manifestFile);
         final uid = (parsed?['UniqueID'] ?? '').toString().trim();
         final modName = (parsed?['Name'] ?? '').toString().trim();
@@ -584,21 +734,35 @@ class AssetPatchService {
     return packages;
   }
 
-  /// 将暂存目录中的同 UniqueID 覆盖包/汉化包合并覆写进目标已安装 MOD 文件夹（双端通用，绝不产生重复 UniqueID 冲突）
+  /// 将暂存目录中的同 UniqueID 覆盖包/汉化包合并覆写进目标已安装 MOD 文件夹（支持嵌套子组件精准覆写，双端通用，绝不产生重复 UniqueID 冲突）
+  /// 当 [preserveManifest] 为 true 时跳过覆盖包中的 manifest.json，避免旧版覆盖式汉化包把原主 MOD 的新版本号覆写倒退。
   static Future<int> mergeModPackageIntoExisting({
     required String modsDir,
     required Directory stagingDir,
     required StagingModPackage pkg,
     required String targetModFolder,
+    String targetSubdir = '',
+    bool preserveManifest = false,
     bool useAndroidShizuku = false,
   }) async {
-    final mappings = pkg.fileRelPaths.map((rel) {
+    final cleanSubdir = targetSubdir
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final filteredPaths = preserveManifest
+        ? pkg.fileRelPaths
+            .where((rel) => rel.toLowerCase() != 'manifest.json')
+            .toList()
+        : pkg.fileRelPaths;
+    final effectivePaths =
+        filteredPaths.isNotEmpty ? filteredPaths : pkg.fileRelPaths;
+    final mappings = effectivePaths.map((rel) {
       final zipEntry =
           pkg.modRootRelPath.isEmpty ? rel : '${pkg.modRootRelPath}/$rel';
+      final dstRel = cleanSubdir.isEmpty ? rel : '$cleanSubdir/$rel';
       return PatchFileMapping(
         zipEntryPath: zipEntry,
         fileName: p.posix.basename(rel),
-        targetRelPath: rel,
+        targetRelPath: dstRel,
         exactSubpathMatch: true,
       );
     }).toList();

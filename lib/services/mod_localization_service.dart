@@ -79,6 +79,8 @@ class LocalModI18nProbe {
     this.dependencyUniqueIds = const [],
     this.requiredDependencyUniqueIds = const [],
     this.allUniqueIds = const [],
+    this.uniqueIdSubdirs = const {},
+    this.updateKeys = const [],
     this.i18nLanguages = const [],
     this.hasContentJson = false,
     this.contentHasChinese = false,
@@ -116,6 +118,12 @@ class LocalModI18nProbe {
 
   /// 该 MOD 顶层及内部子组件全部 manifest.json 的 UniqueID 列表（兼容多子组件大扩展包）
   final List<String> allUniqueIds;
+
+  /// 各子组件 UniqueID（小写）对应的相对顶层 MOD 目录的子文件夹路径（空字符串表示直接在顶层目录）
+  final Map<String, String> uniqueIdSubdirs;
+
+  /// 主 manifest.json 中作者声明的完整原始 UpdateKeys（保留 @subkey 与多平台标识，供 SMAPI 官方查更新接口精准使用）
+  final List<String> updateKeys;
   final List<String> i18nLanguages;
   final bool hasContentJson;
   final bool contentHasChinese;
@@ -137,12 +145,36 @@ class LocalModI18nProbe {
   /// 该本地模组是否支持在「模组配置中心」进行可视化参数调节
   bool get isConfigurable => configRelPath.isNotEmpty || hasConfigSchema;
 
+  /// 根据子组件 UniqueID 解析它在当前 MOD 顶层文件夹内的真实相对子目录（用于多子包/嵌套目录精准覆写）
+  String subdirForUniqueId(String uniqueId) {
+    final key = uniqueId.trim().toLowerCase();
+    if (key.isNotEmpty && uniqueIdSubdirs.containsKey(key)) {
+      return uniqueIdSubdirs[key] ?? '';
+    }
+    if (uniqueIdSubdirs.isEmpty && manifestRelPath.contains('/')) {
+      final idx = manifestRelPath.lastIndexOf('/');
+      return idx > 0 ? manifestRelPath.substring(0, idx) : '';
+    }
+    return '';
+  }
+
   factory LocalModI18nProbe.fromMap(Map<String, dynamic> m) {
     final langsRaw = m['i18nLanguages'] as List<dynamic>? ?? const [];
     final depsRaw = m['dependencyUniqueIds'] as List<dynamic>? ?? const [];
     final reqDepsRaw =
         m['requiredDependencyUniqueIds'] as List<dynamic>? ?? const [];
     final allUidsRaw = m['allUniqueIds'] as List<dynamic>? ?? const [];
+    final updateKeysRaw = m['updateKeys'] as List<dynamic>? ?? const [];
+    final subdirsRaw = m['uniqueIdSubdirs'];
+    final subdirsMap = <String, String>{};
+    if (subdirsRaw is Map) {
+      subdirsRaw.forEach((k, v) {
+        final key = k.toString().trim().toLowerCase();
+        if (key.isNotEmpty) {
+          subdirsMap[key] = v.toString().replaceAll('\\', '/').trim();
+        }
+      });
+    }
     return LocalModI18nProbe(
       hasI18nFolder: m['hasI18nFolder'] == true,
       hasChineseI18n: m['hasChineseI18n'] == true,
@@ -155,6 +187,11 @@ class LocalModI18nProbe {
       requiredDependencyUniqueIds:
           reqDepsRaw.map((e) => e.toString()).toList(),
       allUniqueIds: allUidsRaw.map((e) => e.toString()).toList(),
+      uniqueIdSubdirs: subdirsMap,
+      updateKeys: updateKeysRaw
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
       i18nLanguages: langsRaw.map((e) => e.toString()).toList(),
       hasContentJson: m['hasContentJson'] == true,
       contentHasChinese: m['contentHasChinese'] == true,
@@ -404,6 +441,9 @@ class ModLocalizationService {
     final reqDepSeenLower = <String>{};
     final allUids = <String>[];
     final uidSeenLower = <String>{};
+    final uniqueIdSubdirs = <String, String>{};
+    final updateKeys = <String>[];
+    final updateKeySeen = <String>{};
     final i18nLangs = <String>{};
     bool hasContentJson = false;
     bool contentHasZh = false;
@@ -430,11 +470,14 @@ class ModLocalizationService {
       }
     }
 
-    void addSelfUid(String raw) {
+    void addSelfUid(String raw, {String subdirRel = ''}) {
       final u = raw.trim();
-      if (u.isNotEmpty && uidSeenLower.add(u.toLowerCase())) {
+      if (u.isEmpty) return;
+      final lower = u.toLowerCase();
+      if (uidSeenLower.add(lower)) {
         allUids.add(u);
       }
+      uniqueIdSubdirs.putIfAbsent(lower, () => subdirRel);
     }
 
     String relOf(String fullPath) =>
@@ -550,7 +593,22 @@ class ModLocalizationService {
                   }
 
                   final uid = (readCi(mObj, 'UniqueID') ?? '').toString();
-                  addSelfUid(uid);
+                  final manifestRel = relOf(entity.path);
+                  final slashIdx = manifestRel.lastIndexOf('/');
+                  final subdirRel =
+                      slashIdx > 0 ? manifestRel.substring(0, slashIdx) : '';
+                  addSelfUid(uid, subdirRel: subdirRel);
+                  if (depth <= 1 && updateKeys.isEmpty) {
+                    final rawKeys = readCi(mObj, 'UpdateKeys');
+                    if (rawKeys is List) {
+                      for (final k in rawKeys) {
+                        final s = k.toString().trim();
+                        if (s.isNotEmpty && updateKeySeen.add(s.toLowerCase())) {
+                          updateKeys.add(s);
+                        }
+                      }
+                    }
+                  }
                   final cpf = readCi(mObj, 'ContentPackFor');
                   if (cpf is Map) {
                     final cpfMap = Map<String, dynamic>.from(cpf);
@@ -643,6 +701,8 @@ class ModLocalizationService {
       dependencyUniqueIds: depUids,
       requiredDependencyUniqueIds: reqDepUids,
       allUniqueIds: allUids,
+      uniqueIdSubdirs: uniqueIdSubdirs,
+      updateKeys: updateKeys,
       i18nLanguages: i18nLangs.toList(),
       hasContentJson: hasContentJson,
       contentHasChinese: contentHasZh,

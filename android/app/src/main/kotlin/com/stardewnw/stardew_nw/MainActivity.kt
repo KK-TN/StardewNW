@@ -19,6 +19,7 @@ import androidx.documentfile.provider.DocumentFile
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import net.sf.sevenzipjbinding.ArchiveFormat
 import net.sf.sevenzipjbinding.ExtractAskMode
 import net.sf.sevenzipjbinding.ExtractOperationResult
 import net.sf.sevenzipjbinding.IArchiveExtractCallback
@@ -84,7 +85,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(13)
+            .version(18)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -778,8 +779,44 @@ class MainActivity : FlutterActivity() {
         var raf: RandomAccessFile? = null
         var inArchive: IInArchive? = null
         try {
+            // 先读文件头魔数判断准确格式，防止无扩展名 UUID 文件自动探测失准
+            val magic = ByteArray(8)
+            val magicRead = FileInputStream(archiveFile).use { it.read(magic) }
+            val detectedFormat: ArchiveFormat? = when {
+                magicRead >= 4 &&
+                    magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                    (magic[2] == 0x03.toByte() || magic[2] == 0x05.toByte() || magic[2] == 0x07.toByte()) ->
+                    ArchiveFormat.ZIP
+                magicRead >= 7 &&
+                    magic[0] == 0x52.toByte() && magic[1] == 0x61.toByte() &&
+                    magic[2] == 0x72.toByte() && magic[3] == 0x21.toByte() &&
+                    magic[4] == 0x1A.toByte() && magic[5] == 0x07.toByte() &&
+                    magic[6] == 0x01.toByte() ->
+                    ArchiveFormat.RAR5
+                magicRead >= 6 &&
+                    magic[0] == 0x52.toByte() && magic[1] == 0x61.toByte() &&
+                    magic[2] == 0x72.toByte() && magic[3] == 0x21.toByte() &&
+                    magic[4] == 0x1A.toByte() && magic[5] == 0x07.toByte() ->
+                    ArchiveFormat.RAR
+                magicRead >= 6 &&
+                    magic[0] == 0x37.toByte() && magic[1] == 0x7A.toByte() &&
+                    magic[2] == 0xBC.toByte() && magic[3] == 0xAF.toByte() &&
+                    magic[4] == 0x27.toByte() && magic[5] == 0x1C.toByte() ->
+                    ArchiveFormat.SEVEN_ZIP
+                else -> null
+            }
+
             raf = RandomAccessFile(archiveFile, "r")
-            inArchive = SevenZip.openInArchive(null, RandomAccessFileInStream(raf))
+            inArchive = try {
+                SevenZip.openInArchive(detectedFormat, RandomAccessFileInStream(raf))
+            } catch (_: Exception) {
+                if (detectedFormat != null) {
+                    raf.seek(0)
+                    SevenZip.openInArchive(null, RandomAccessFileInStream(raf))
+                } else {
+                    throw IllegalStateException("无法识别该压缩包格式，可能文件已损坏或带密码")
+                }
+            }
             val archive = inArchive
                 ?: throw IllegalStateException("无法解析该压缩包，可能文件已损坏或带加密密码")
 
@@ -853,6 +890,17 @@ class MainActivity : FlutterActivity() {
 
             archive.extract(null, false, callback)
             callback.checkErrors()
+            // 递归放开 outDir 及所有中间多层新建子目录的全局可读/可执行权限，确保 Shizuku UID 2000 100% 可遍历
+            fun chmodTreeWorldReadable(f: File) {
+                f.setReadable(true, false)
+                if (f.isDirectory) {
+                    f.setExecutable(true, false)
+                    for (c in f.listFiles() ?: emptyArray()) {
+                        chmodTreeWorldReadable(c)
+                    }
+                }
+            }
+            chmodTreeWorldReadable(outDir)
         } finally {
             try {
                 inArchive?.close()

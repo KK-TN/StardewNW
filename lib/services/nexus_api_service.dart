@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import '../models/mod_models.dart';
+import 'local_mod_health_service.dart';
 import 'system_proxy_service.dart';
 
 /// Nexus Mods 接口服务（基于 v2 GraphQL 公开接口 + v1 会员直链接口）
@@ -252,6 +253,92 @@ class NexusApiService {
       throw firstError;
     }
     return result;
+  }
+
+  /// 调用 SMAPI 官方更新检测 API（https://smapi.io/api/v3.0/mods）：
+  /// 按每个模组的 UniqueID + 本地版本号 + 原始 UpdateKeys 批量权威核验（内置社区人工版本纠错表与 @subkey 精确校验）。
+  /// 若网络受限或超时则静默返回空映射，由上层无缝回退至 N 网核验通道，绝不阻塞主流程。
+  Future<Map<String, SmapiOfficialUpdateResult>> fetchSmapiOfficialUpdates(
+    List<LocalModHealthInput> mods,
+  ) async {
+    final payloadMods = <Map<String, dynamic>>[];
+    final seenUid = <String>{};
+    for (final m in mods) {
+      final uid = m.uniqueId.trim();
+      final ver = m.version.trim();
+      if (uid.isEmpty || ver.isEmpty || ver == '-') continue;
+      final lower = uid.toLowerCase();
+      if (!seenUid.add(lower)) continue;
+      final keys = <String>[
+        ...m.updateKeys.where((k) => k.trim().isNotEmpty),
+        if (m.updateKeys.isEmpty && m.authoritativeNexusId > 0)
+          'Nexus:${m.authoritativeNexusId}',
+      ];
+      payloadMods.add({
+        'id': uid,
+        'installedVersion': ver,
+        if (keys.isNotEmpty) 'updateKeys': keys,
+      });
+    }
+    if (payloadMods.isEmpty) return const {};
+
+    final out = <String, SmapiOfficialUpdateResult>{};
+    const chunkSize = 150;
+    for (int i = 0; i < payloadMods.length; i += chunkSize) {
+      final chunk = payloadMods.sublist(
+        i,
+        (i + chunkSize) > payloadMods.length ? payloadMods.length : i + chunkSize,
+      );
+      try {
+        final resp = await _dio.post<dynamic>(
+          'https://smapi.io/api/v3.0/mods',
+          data: {
+            'mods': chunk,
+            'apiVersion': '4.1.10',
+            'gameVersion': '1.6.15',
+            'platform': Platform.isAndroid ? 'Android' : 'Windows',
+            'includeExtendedMetadata': false,
+          },
+          options: Options(
+            sendTimeout: const Duration(seconds: 10),
+            receiveTimeout: const Duration(seconds: 14),
+            headers: const {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'User-Agent': 'StardewNW/1.14.0',
+            },
+          ),
+        );
+        final list = resp.data;
+        if (list is! List) continue;
+        for (final item in list) {
+          if (item is! Map) continue;
+          final id = (item['id'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          final errors = item['errors'] as List<dynamic>? ?? const [];
+          final sug = item['suggestedUpdate'];
+          String? sugVer;
+          String? sugUrl;
+          if (sug is Map) {
+            final v = (sug['version'] ?? '').toString().trim();
+            if (v.isNotEmpty) sugVer = v;
+            final u = (sug['url'] ?? '').toString().trim();
+            if (u.isNotEmpty) sugUrl = u;
+          }
+          // 若 SMAPI 返回了具体报错（如找不到任何更新源/网络错误）且未给出 suggestedUpdate，则不标记为权威，交由 N 网兜底
+          final isAuth = errors.isEmpty || sugVer != null;
+          out[id.toLowerCase()] = SmapiOfficialUpdateResult(
+            uniqueId: id,
+            authoritative: isAuth,
+            suggestedVersion: sugVer,
+            updateUrl: sugUrl,
+          );
+        }
+      } catch (_) {
+        // SMAPI 官网偶发波动或不可达时静默忽略，让 N 网 + modFiles 通道完整兜底
+      }
+    }
+    return out;
   }
 
   /// 从 MOD 英文名中提取最具主题区分度的 1~2 个核心关键词（供「类似 MOD」推荐检索）

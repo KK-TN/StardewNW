@@ -10,14 +10,16 @@ import '../../services/mod_share_list_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_log_analyzer_service.dart';
 
-/// 1. 本地模组「缺失前置一键体检」弹窗
-class MissingDepsAuditSheet extends StatelessWidget {
+/// 1. 本地模组「缺失前置一键体检」弹窗（支持启用被禁用前置后弹窗内实时联动刷新）
+class MissingDepsAuditSheet extends StatefulWidget {
   const MissingDepsAuditSheet({
     super.key,
     required this.entries,
     required this.zhNames,
     required this.onEnableDisabledMod,
     required this.onOpenOrSearchDependency,
+    this.getLatestEntries,
+    this.getLatestZhNames,
   });
 
   final List<ModDependencyAuditEntry> entries;
@@ -25,10 +27,39 @@ class MissingDepsAuditSheet extends StatelessWidget {
   final Future<void> Function(String folderName) onEnableDisabledMod;
   final Future<void> Function(MissingDependencyIssue issue)
       onOpenOrSearchDependency;
+  final List<ModDependencyAuditEntry> Function()? getLatestEntries;
+  final Map<String, String> Function()? getLatestZhNames;
+
+  @override
+  State<MissingDepsAuditSheet> createState() => _MissingDepsAuditSheetState();
+}
+
+class _MissingDepsAuditSheetState extends State<MissingDepsAuditSheet> {
+  late List<ModDependencyAuditEntry> _entries;
+  late Map<String, String> _zhNames;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _entries = widget.entries;
+    _zhNames = widget.zhNames;
+  }
+
+  void _syncLatest() {
+    if (widget.getLatestEntries != null) {
+      _entries = widget.getLatestEntries!();
+    }
+    if (widget.getLatestZhNames != null) {
+      _zhNames = widget.getLatestZhNames!();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final entries = _entries;
+    final zhNames = _zhNames;
     // 汇总被多个模组共同缺失的唯一前置清单，便于用户一目了然集中补装
     final uniqueMissing = <String, MissingDependencyIssue>{};
     for (final e in entries) {
@@ -224,14 +255,20 @@ class MissingDepsAuditSheet extends StatelessWidget {
                                             visualDensity:
                                                 VisualDensity.compact,
                                           ),
-                                          onPressed: () async {
-                                            await onEnableDisabledMod(
-                                              iss.disabledFolderName!,
-                                            );
-                                            if (ctx.mounted) {
-                                              Navigator.pop(ctx);
-                                            }
-                                          },
+                                          onPressed: _busy
+                                              ? null
+                                              : () async {
+                                                  setState(() => _busy = true);
+                                                  await widget
+                                                      .onEnableDisabledMod(
+                                                    iss.disabledFolderName!,
+                                                  );
+                                                  if (!mounted) return;
+                                                  setState(() {
+                                                    _busy = false;
+                                                    _syncLatest();
+                                                  });
+                                                },
                                           child: const Text(
                                             '一键启用',
                                             style: TextStyle(fontSize: 11.5),
@@ -245,7 +282,8 @@ class MissingDepsAuditSheet extends StatelessWidget {
                                           ),
                                           onPressed: () async {
                                             Navigator.pop(ctx);
-                                            await onOpenOrSearchDependency(iss);
+                                            await widget
+                                                .onOpenOrSearchDependency(iss);
                                           },
                                           child: Text(
                                             iss.knownNexusId != null
@@ -274,7 +312,7 @@ class MissingDepsAuditSheet extends StatelessWidget {
   }
 }
 
-/// 2. SMAPI 日志「红字崩溃急救箱」弹窗
+/// 2. SMAPI 日志「红字崩溃急救箱」弹窗（自动对照当前硬盘 Mods 目录过滤已卸载/已禁用/已补齐前置的历史报错）
 class SmapiLogDoctorSheet extends StatefulWidget {
   const SmapiLogDoctorSheet({
     super.key,
@@ -283,6 +321,8 @@ class SmapiLogDoctorSheet extends StatefulWidget {
     required this.installedMods,
     required this.onDisableLocalMod,
     required this.onSearchOrOpenMod,
+    this.getLatestInstalledMods,
+    this.hasLocalModsSnapshot = true,
   });
 
   final String modsDir;
@@ -291,6 +331,8 @@ class SmapiLogDoctorSheet extends StatefulWidget {
   final Future<void> Function(String folderName) onDisableLocalMod;
   final Future<void> Function(String modNameOrUniqueId, {int? knownNexusId})
       onSearchOrOpenMod;
+  final List<LocalModHealthInput> Function()? getLatestInstalledMods;
+  final bool hasLocalModsSnapshot;
 
   @override
   State<SmapiLogDoctorSheet> createState() => _SmapiLogDoctorSheetState();
@@ -299,13 +341,34 @@ class SmapiLogDoctorSheet extends StatefulWidget {
 class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
   bool _loading = true;
   String? _loadError;
+  SmapiRawLogLoadResult? _rawLog;
+  bool _isLocalAutoLog = true;
   SmapiLogReport? _report;
   final Set<String> _disabledInSession = {};
+
+  List<LocalModHealthInput> get _liveInstalledMods =>
+      widget.getLatestInstalledMods?.call() ?? widget.installedMods;
 
   @override
   void initState() {
     super.initState();
     _loadDefaultLog();
+  }
+
+  void _reanalyzeCurrentRawLog() {
+    final raw = _rawLog;
+    if (raw == null || !raw.found) return;
+    final rep = SmapiLogAnalyzerService.analyzeLogText(
+      raw.content,
+      logPath: raw.path,
+      lastModified: raw.lastModified,
+      installedMods: _liveInstalledMods,
+      hasLocalModsSnapshot: widget.hasLocalModsSnapshot && _isLocalAutoLog,
+    );
+    setState(() {
+      _loading = false;
+      _report = rep;
+    });
   }
 
   Future<void> _loadDefaultLog() async {
@@ -321,21 +384,15 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
     if (!raw.found) {
       setState(() {
         _loading = false;
+        _rawLog = null;
         _report = null;
         _loadError = raw.errorMessage ?? '未找到 SMAPI 日志文件。';
       });
       return;
     }
-    final rep = SmapiLogAnalyzerService.analyzeLogText(
-      raw.content,
-      logPath: raw.path,
-      lastModified: raw.lastModified,
-      installedMods: widget.installedMods,
-    );
-    setState(() {
-      _loading = false;
-      _report = rep;
-    });
+    _rawLog = raw;
+    _isLocalAutoLog = true;
+    _reanalyzeCurrentRawLog();
   }
 
   Future<void> _pickManualLogFile() async {
@@ -356,20 +413,14 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
     if (!raw.found) {
       setState(() {
         _loading = false;
+        _rawLog = null;
         _loadError = raw.errorMessage;
       });
       return;
     }
-    final rep = SmapiLogAnalyzerService.analyzeLogText(
-      raw.content,
-      logPath: raw.path,
-      lastModified: raw.lastModified,
-      installedMods: widget.installedMods,
-    );
-    setState(() {
-      _loading = false;
-      _report = rep;
-    });
+    _rawLog = raw;
+    _isLocalAutoLog = false;
+    _reanalyzeCurrentRawLog();
   }
 
   Color _issueColor(SmapiLogIssueType type) {
@@ -508,8 +559,11 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
                                 Expanded(
                                   child: Text(
                                     _report!.isHealthy
-                                        ? '日志很健康！未发现红字报错或跳过的模组'
-                                        : '诊断出 ${_report!.issues.length} 项异常，请按下方建议排查',
+                                        ? (_report!.resolvedIssues.isNotEmpty
+                                            ? '当前活跃报错已清零！（已自动过滤 ${_report!.resolvedIssues.length} 条已卸载/已处理的历史报错）'
+                                            : '日志很健康！未发现红字报错或跳过的模组')
+                                        : '当前仍有 ${_report!.issues.length} 项待处理异常'
+                                            '${_report!.resolvedIssues.isNotEmpty ? '（已过滤 ${_report!.resolvedIssues.length} 条已卸载/已处理）' : ''}',
                                     style: TextStyle(
                                       fontWeight: FontWeight.w800,
                                       fontSize: 13,
@@ -555,6 +609,18 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
                                 color: theme.colorScheme.onSurfaceVariant,
                               ),
                             ),
+                            if (_report!.logPath.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                '来源日志：${_report!.logPath}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.2,
+                                  color: theme.colorScheme.outline,
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -685,8 +751,8 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
                                           await widget
                                               .onDisableLocalMod(folder);
                                           if (!mounted) return;
-                                          setState(() =>
-                                              _disabledInSession.add(folder));
+                                          _disabledInSession.add(folder);
+                                          _reanalyzeCurrentRawLog();
                                         },
                                         icon: const Icon(
                                           Icons.block_rounded,
@@ -758,6 +824,90 @@ class _SmapiLogDoctorSheetState extends State<SmapiLogDoctorSheet> {
                           ),
                         );
                       }),
+                      if (_report!.resolvedIssues.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: theme.colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.35),
+                          child: ExpansionTile(
+                            dense: true,
+                            tilePadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 0,
+                            ),
+                            childrenPadding: const EdgeInsets.fromLTRB(
+                              12,
+                              0,
+                              12,
+                              10,
+                            ),
+                            leading: const Icon(
+                              Icons.check_circle_outline_rounded,
+                              size: 18,
+                              color: Color(0xFF1B8A5A),
+                            ),
+                            title: Text(
+                              '已自动过滤 ${_report!.resolvedIssues.length} 条历史报错（已卸载 / 已禁用 / 已补前置）',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '上次启动游戏产生的旧日志记录，重新进一次游戏后 SMAPI 会自动覆盖刷新',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: theme.colorScheme.outline,
+                              ),
+                            ),
+                            children: _report!.resolvedIssues
+                                .map(
+                                  (r) => Padding(
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF1B8A5A)
+                                                .withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(5),
+                                          ),
+                                          child: Text(
+                                            r.resolvedReason ?? '已处理',
+                                            style: const TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w700,
+                                              color: Color(0xFF1B8A5A),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Expanded(
+                                          child: Text(
+                                            '${r.modName}：${r.zhTitle}',
+                                            style: TextStyle(
+                                              fontSize: 11.2,
+                                              color: theme
+                                                  .colorScheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                          ),
+                        ),
+                      ],
                       if (_report!.updateHints.isNotEmpty) ...[
                         const SizedBox(height: 6),
                         Text(
@@ -818,6 +968,7 @@ class ModProfilesSheet extends StatefulWidget {
     required this.modsDir,
     required this.useAndroidShizuku,
     required this.onAppliedSwitch,
+    this.getLatestCurrentMods,
   });
 
   final SettingsService settingsService;
@@ -825,6 +976,7 @@ class ModProfilesSheet extends StatefulWidget {
   final String modsDir;
   final bool useAndroidShizuku;
   final Future<void> Function() onAppliedSwitch;
+  final List<LocalModHealthInput> Function()? getLatestCurrentMods;
 
   @override
   State<ModProfilesSheet> createState() => _ModProfilesSheetState();
@@ -833,10 +985,14 @@ class ModProfilesSheet extends StatefulWidget {
 class _ModProfilesSheetState extends State<ModProfilesSheet> {
   bool _switching = false;
 
+  List<LocalModHealthInput> get _liveMods =>
+      widget.getLatestCurrentMods?.call() ?? widget.currentMods;
+
   Future<void> _promptSaveNewProfile() async {
     final nameCtrl = TextEditingController();
     final noteCtrl = TextEditingController();
-    final enabledCount = widget.currentMods.where((m) => m.enabled).length;
+    final liveMods = _liveMods;
+    final enabledCount = liveMods.where((m) => m.enabled).length;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -846,7 +1002,7 @@ class _ModProfilesSheetState extends State<ModProfilesSheet> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '将记录当前已启用的 $enabledCount 个模组状态（其余 ${widget.currentMods.length - enabledCount} 个保持禁用）。',
+              '将记录当前已启用的 $enabledCount 个模组状态（其余 ${liveMods.length - enabledCount} 个保持禁用）。',
               style: const TextStyle(fontSize: 12.5),
             ),
             const SizedBox(height: 10),
@@ -892,7 +1048,7 @@ class _ModProfilesSheetState extends State<ModProfilesSheet> {
       id: 'prof_${DateTime.now().millisecondsSinceEpoch}',
       name: name,
       note: note,
-      mods: widget.currentMods,
+      mods: _liveMods,
     );
     await widget.settingsService.saveModProfile(profile);
     if (!mounted) return;
@@ -955,7 +1111,7 @@ class _ModProfilesSheetState extends State<ModProfilesSheet> {
       id: profile.id,
       name: profile.name,
       note: profile.note,
-      mods: widget.currentMods,
+      mods: _liveMods,
     );
     await widget.settingsService.saveModProfile(updated);
     if (!mounted) return;
@@ -1120,7 +1276,7 @@ class _ModProfilesSheetState extends State<ModProfilesSheet> {
                       final prof = profiles[idx];
                       final diff = ModProfileService.computeSwitchDiff(
                         profile: prof,
-                        currentMods: widget.currentMods,
+                        currentMods: _liveMods,
                       );
                       return Card(
                         margin: EdgeInsets.zero,

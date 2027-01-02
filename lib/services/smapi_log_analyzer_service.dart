@@ -30,6 +30,7 @@ class SmapiLogIssue {
     this.missingDepIds = const [],
     this.matchedFolderName,
     this.matchedEnabled,
+    this.resolvedReason,
   });
 
   final SmapiLogIssueType type;
@@ -45,6 +46,27 @@ class SmapiLogIssue {
   /// 智能反查到的本机 Mods 目录下对应文件夹名（供急救箱直接「一键禁用」）
   final String? matchedFolderName;
   final bool? matchedEnabled;
+
+  /// 若该条日志报错对照当前本机 Mods 目录已经解决（如对应 MOD 已卸载、已禁用或缺失前置已补齐），记录原因供折叠归档
+  final String? resolvedReason;
+
+  bool get isResolved =>
+      resolvedReason != null && resolvedReason!.trim().isNotEmpty;
+
+  SmapiLogIssue copyWith({String? resolvedReason}) {
+    return SmapiLogIssue(
+      type: type,
+      modName: modName,
+      zhTitle: zhTitle,
+      zhAdvice: zhAdvice,
+      rawMessage: rawMessage,
+      occurrences: occurrences,
+      missingDepIds: missingDepIds,
+      matchedFolderName: matchedFolderName,
+      matchedEnabled: matchedEnabled,
+      resolvedReason: resolvedReason ?? this.resolvedReason,
+    );
+  }
 }
 
 /// SMAPI 日志里提示的可更新模组条目
@@ -72,6 +94,8 @@ class SmapiLogReport {
     required this.loadedModsCount,
     required this.issues,
     required this.updateHints,
+    this.resolvedIssues = const [],
+    this.filteredOutUpdateHintsCount = 0,
     this.lastModified,
   });
 
@@ -80,8 +104,16 @@ class SmapiLogReport {
   final String gameVersion;
   final String platformInfo;
   final int loadedModsCount;
+
+  /// 当前本机依然存在且尚未处理的活跃问题
   final List<SmapiLogIssue> issues;
+
+  /// 经对照当前本机 Mods 目录，确认已卸载/已禁用/前置已补齐的历史日志问题（默认自动隐藏防干扰）
+  final List<SmapiLogIssue> resolvedIssues;
+
+  /// 依然需要处理的日志更新提示（已自动过滤本机已卸载、已禁用或已升级到最新版本的条目）
   final List<SmapiLogUpdateHint> updateHints;
+  final int filteredOutUpdateHintsCount;
   final DateTime? lastModified;
 
   bool get isHealthy => issues.isEmpty;
@@ -270,12 +302,18 @@ class SmapiLogAnalyzerService {
     }
   }
 
-  /// 核心纯解析方法：解析 `SMAPI-latest.txt` / `SMAPI-crash.txt` 并生成面向中文玩家的崩溃急救报告
+  /// 核心纯解析方法：解析 `SMAPI-latest.txt` / `SMAPI-crash.txt` 并生成面向中文玩家的崩溃急救报告。
+  /// 当传入 [hasLocalModsSnapshot] 为 true（或 [installedMods] 非空）时，自动对照当前硬盘 Mods 目录实时核销：
+  /// 1. 已从本机卸载的模组报错自动归档隐藏，不再继续报警；
+  /// 2. 已在本机禁用的模组报错自动归档隐藏；
+  /// 3. 原先报缺前置但现已补装并启用的问题自动归档隐藏；
+  /// 4. 日志里的可更新提示同步过滤掉已卸载、已禁用或已更新至最新版的模组。
   static SmapiLogReport analyzeLogText(
     String logText, {
     String logPath = '',
     DateTime? lastModified,
     List<LocalModHealthInput> installedMods = const [],
+    bool? hasLocalModsSnapshot,
   }) {
     final lines = logText.replaceAll('\r\n', '\n').split('\n');
     String smapiVersion = '';
@@ -333,12 +371,82 @@ class SmapiLogAnalyzerService {
               m.folderName.replaceFirst(RegExp(r'^\.+'), '').toLowerCase();
           if (eng.contains(core) ||
               core.contains(eng) && eng.length >= 5 ||
-              folderClean.contains(core)) {
+              folderClean.contains(core) ||
+              (folderClean.length >= 4 && core.contains(folderClean))) {
             return m;
           }
         }
       }
       return null;
+    }
+
+    final shouldReconcileWithDisk = hasLocalModsSnapshot == true;
+    final enabledUidSet = <String>{};
+    final enabledDepTokens = <String>{};
+    String normDepToken(String raw) => raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\([^)]*\)'), ' ')
+        .replaceAll(RegExp(r'\[[^\]]*\]'), ' ')
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fa5.]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    if (shouldReconcileWithDisk) {
+      for (final m in installedMods) {
+        if (!m.enabled) continue;
+        void addToken(String s) {
+          final t = normDepToken(s);
+          if (t.isNotEmpty) enabledDepTokens.add(t);
+          final compact = t.replaceAll(RegExp(r'[\s._\-]+'), '');
+          if (compact.length >= 3) enabledDepTokens.add(compact);
+        }
+
+        if (m.uniqueId.trim().isNotEmpty) {
+          final uLower = m.uniqueId.trim().toLowerCase();
+          enabledUidSet.add(uLower);
+          addToken(uLower);
+          addToken(LocalModHealthService.friendlyNameForUniqueId(uLower));
+        }
+        for (final u in m.allUniqueIds) {
+          if (u.trim().isNotEmpty) {
+            final uLower = u.trim().toLowerCase();
+            enabledUidSet.add(uLower);
+            addToken(uLower);
+            addToken(LocalModHealthService.friendlyNameForUniqueId(uLower));
+          }
+        }
+        addToken(m.name);
+        addToken(LocalModCatalogService.extractOriginalEnglishName(m.name));
+        addToken(m.folderName.replaceFirst(RegExp(r'^\.+'), ''));
+      }
+    }
+
+    bool isDepInstalledAndEnabled(String rawDep) {
+      final lower = rawDep.trim().toLowerCase();
+      if (lower.isEmpty) return false;
+      if (enabledUidSet.contains(lower)) return true;
+      final t = normDepToken(rawDep);
+      if (t.isNotEmpty && enabledDepTokens.contains(t)) return true;
+      final compact = t.replaceAll(RegExp(r'[\s._\-]+'), '');
+      if (compact.length >= 3 && enabledDepTokens.contains(compact)) return true;
+      final friendly = normDepToken(
+        LocalModHealthService.friendlyNameForUniqueId(rawDep),
+      );
+      if (friendly.isNotEmpty && enabledDepTokens.contains(friendly)) {
+        return true;
+      }
+      return false;
+    }
+
+    bool isSystemLogSource(String modName) {
+      final lower = modName.trim().toLowerCase();
+      return lower.isEmpty ||
+          lower == 'smapi' ||
+          lower == 'game' ||
+          lower == 'console commands' ||
+          lower == 'save backup' ||
+          lower == 'error handler';
     }
 
     for (final rawLine in lines) {
@@ -364,14 +472,17 @@ class SmapiLogAnalyzerService {
         }
       }
 
-      // 识别 Skipped mods 区块起止
+      // 识别 Skipped mods 区块起止（SMAPI 仅在 [ERROR SMAPI] 级别打印 Skipped mods 及其列表项）
       if (source == 'SMAPI' &&
-          RegExp(r'^Skipped mods\s*$', caseSensitive: false).hasMatch(bodyTrim)) {
+          level == 'ERROR' &&
+          RegExp(r'^Skipped mods\s*$', caseSensitive: false)
+              .hasMatch(bodyTrim)) {
         inSkippedBlock = true;
         inUpdateBlock = false;
         continue;
       }
       if (source == 'SMAPI' &&
+          level == 'ALERT' &&
           RegExp(r'^You can update \d+ mods?:', caseSensitive: false)
               .hasMatch(bodyTrim)) {
         inUpdateBlock = true;
@@ -380,30 +491,32 @@ class SmapiLogAnalyzerService {
       }
 
       if (inSkippedBlock) {
-        if (source != 'SMAPI' ||
-            (bodyTrim.isNotEmpty &&
-                !body.startsWith(' ') &&
-                !bodyTrim.startsWith('-') &&
-                !bodyTrim.startsWith('These mods') &&
-                !bodyTrim.startsWith('Patched'))) {
+        // 一旦离开 [ERROR SMAPI]（例如进入 [INFO SMAPI] Patched game code / Loaded content packs / TRACE 等正常信息区），立即无条件结束 Skipped 区块
+        if (source != 'SMAPI' || level != 'ERROR') {
           inSkippedBlock = false;
-        } else if (bodyTrim.startsWith('- ')) {
-          final parsed = _parseSkippedModLine(
-            bodyTrim.substring(2).trim(),
-            matchLocalMod,
-          );
-          if (parsed != null) issues.add(parsed);
+        } else {
+          if (bodyTrim.startsWith('- ')) {
+            final parsed = _parseSkippedModLine(
+              bodyTrim.substring(2).trim(),
+              matchLocalMod,
+            );
+            if (parsed != null) issues.add(parsed);
+          }
+          // 吞掉 Skipped mods 区块内的虚线、导语与多行折行续行，防止漏到下方被误当成独立运行期红字
           continue;
         }
       }
 
       if (inUpdateBlock) {
         if (source != 'SMAPI' ||
-            (bodyTrim.isNotEmpty && !bodyTrim.startsWith('- ') && !body.startsWith(' '))) {
+            level != 'ALERT' ||
+            (bodyTrim.isNotEmpty &&
+                !bodyTrim.startsWith('- ') &&
+                !body.startsWith(' '))) {
           inUpdateBlock = false;
         } else {
           final um = RegExp(
-            r'^(.+?)\s+([\d.a-zA-Z\-]+)\s*:\s*(https?://\S+)?\s*\(you have\s+([\d.a-zA-Z\-]+)\)',
+            r'^(?:-\s*)?(.+?)\s+([\d.a-zA-Z\-]+)\s*:\s*(https?://\S+)?\s*\(you have\s+([\d.a-zA-Z\-]+)\)',
             caseSensitive: false,
           ).firstMatch(bodyTrim);
           if (um != null) {
@@ -420,13 +533,15 @@ class SmapiLogAnalyzerService {
         }
       }
 
-      // 捕获 ERROR 级别的运行时红字（跳过纯堆栈跟踪行和已在 Skipped 区块里记录的重复项）
+      // 捕获 ERROR 级别的运行时红字（严格过滤纯堆栈跟踪行、续行和 SMAPI 汇总提示行）
       if (level == 'ERROR') {
         if (bodyTrim.isEmpty ||
+            body.startsWith('   ') ||
             bodyTrim.startsWith('at ') ||
             bodyTrim.startsWith('---') ||
             bodyTrim.startsWith('Skipped mods') ||
             bodyTrim.startsWith('These mods could not be added') ||
+            bodyTrim.startsWith('Technical details:') ||
             bodyTrim.startsWith('- ')) {
           continue;
         }
@@ -476,14 +591,151 @@ class SmapiLogAnalyzerService {
       );
     }
 
+    // 对照当前硬盘 Mods 目录实时核销已卸载 / 已禁用 / 前置已补齐的历史日志问题
+    // 先汇总本次日志中本身就被 SMAPI 跳过/加载失败的模组标识，避免把「已装但自身加载失败的前置」误当成已解决
+    final failedModTokens = <String>{};
+    for (final iss in issues) {
+      if (iss.type == SmapiLogIssueType.incompatible ||
+          iss.type == SmapiLogIssueType.loadFailed ||
+          iss.type == SmapiLogIssueType.invalidStructure ||
+          iss.type == SmapiLogIssueType.duplicateMod) {
+        final t = normDepToken(iss.modName);
+        if (t.isNotEmpty) failedModTokens.add(t);
+        final compact = t.replaceAll(RegExp(r'[\s._\-]+'), '');
+        if (compact.length >= 3) failedModTokens.add(compact);
+        if (iss.matchedFolderName != null) {
+          final matchedLocal = installedMods.where(
+            (m) => m.folderName == iss.matchedFolderName,
+          );
+          for (final ml in matchedLocal) {
+            if (ml.uniqueId.trim().isNotEmpty) {
+              failedModTokens.add(ml.uniqueId.trim().toLowerCase());
+            }
+            for (final u in ml.allUniqueIds) {
+              if (u.trim().isNotEmpty) {
+                failedModTokens.add(u.trim().toLowerCase());
+              }
+            }
+          }
+        }
+      }
+    }
+
+    bool isDepFailedInLog(String rawDep) {
+      final lower = rawDep.trim().toLowerCase();
+      if (failedModTokens.contains(lower)) return true;
+      final t = normDepToken(rawDep);
+      if (t.isNotEmpty && failedModTokens.contains(t)) return true;
+      final compact = t.replaceAll(RegExp(r'[\s._\-]+'), '');
+      if (compact.length >= 3 && failedModTokens.contains(compact)) return true;
+      final friendly = normDepToken(
+        LocalModHealthService.friendlyNameForUniqueId(rawDep),
+      );
+      if (friendly.isNotEmpty && failedModTokens.contains(friendly)) return true;
+      return false;
+    }
+
+    final activeIssues = <SmapiLogIssue>[];
+    final resolvedIssues = <SmapiLogIssue>[];
+    if (shouldReconcileWithDisk) {
+      for (final issue in issues) {
+        if (isSystemLogSource(issue.modName)) {
+          activeIssues.add(issue);
+          continue;
+        }
+        if (issue.matchedFolderName == null) {
+          resolvedIssues.add(
+            issue.copyWith(resolvedReason: '该模组已从本机卸载'),
+          );
+          continue;
+        }
+        if (issue.matchedEnabled == false) {
+          resolvedIssues.add(
+            issue.copyWith(resolvedReason: '该模组目前已禁用'),
+          );
+          continue;
+        }
+        if (issue.type == SmapiLogIssueType.missingDependency &&
+            issue.missingDepIds.isNotEmpty) {
+          final allDepsReady = issue.missingDepIds.every(
+            (dep) => isDepInstalledAndEnabled(dep) && !isDepFailedInLog(dep),
+          );
+          if (allDepsReady) {
+            resolvedIssues.add(
+              issue.copyWith(resolvedReason: '所需前置已补装并启用'),
+            );
+            continue;
+          }
+          // 若前置其实已经装在硬盘上，但前置本身在本次日志中加载失败，给出更精准的排查提示
+          final failedInstalledDeps = issue.missingDepIds
+              .where(
+                (dep) => isDepInstalledAndEnabled(dep) && isDepFailedInLog(dep),
+              )
+              .toList();
+          if (failedInstalledDeps.isNotEmpty) {
+            final depLabel = failedInstalledDeps
+                .map(LocalModHealthService.friendlyNameForUniqueId)
+                .join('、');
+            activeIssues.add(
+              SmapiLogIssue(
+                type: issue.type,
+                modName: issue.modName,
+                zhTitle: '依赖的前置「$depLabel」加载失败（连带跳过）',
+                zhAdvice:
+                    '你其实已经安装了「$depLabel」，但它在启动时自身加载失败（常见于 PC 专用 .dll 插件在手机端不兼容），请先在上方解决「$depLabel」的报错，本模组才会恢复加载。',
+                rawMessage: issue.rawMessage,
+                occurrences: issue.occurrences,
+                missingDepIds: issue.missingDepIds,
+                matchedFolderName: issue.matchedFolderName,
+                matchedEnabled: issue.matchedEnabled,
+              ),
+            );
+            continue;
+          }
+        }
+        activeIssues.add(issue);
+      }
+    } else {
+      activeIssues.addAll(issues);
+    }
+
+    // 同步过滤日志里已卸载、已禁用或已更新至最新版的 SMAPI 更新提示
+    final activeUpdateHints = <SmapiLogUpdateHint>[];
+    int filteredUpdateHints = 0;
+    if (shouldReconcileWithDisk) {
+      for (final u in updateHints) {
+        if (isSystemLogSource(u.modName)) {
+          activeUpdateHints.add(u);
+          continue;
+        }
+        final matched = matchLocalMod(u.modName);
+        if (matched == null || !matched.enabled) {
+          filteredUpdateHints++;
+          continue;
+        }
+        if (!LocalModHealthService.isRemoteVersionNewer(
+          u.latestVersion,
+          matched.version,
+        )) {
+          filteredUpdateHints++;
+          continue;
+        }
+        activeUpdateHints.add(u);
+      }
+    } else {
+      activeUpdateHints.addAll(updateHints);
+    }
+
     return SmapiLogReport(
       logPath: logPath,
       smapiVersion: smapiVersion,
       gameVersion: gameVersion,
       platformInfo: platformInfo,
       loadedModsCount: loadedModsCount,
-      issues: issues,
-      updateHints: updateHints,
+      issues: activeIssues,
+      resolvedIssues: resolvedIssues,
+      updateHints: activeUpdateHints,
+      filteredOutUpdateHintsCount: filteredUpdateHints,
       lastModified: lastModified,
     );
   }
@@ -493,20 +745,26 @@ class SmapiLogAnalyzerService {
     LocalModHealthInput? Function(String) matchLocalMod,
   ) {
     final becauseIdx = entry.toLowerCase().indexOf(' because ');
-    final modPart =
-        becauseIdx > 0 ? entry.substring(0, becauseIdx).trim() : entry;
-    final reasonPart =
-        becauseIdx > 0 ? entry.substring(becauseIdx + 9).trim() : '';
+    // SMAPI 真正的跳过条目必含 " because <原因>"；若无原因则属于普通清单行（如 Patched game code / Loaded mods），直接忽略防误报
+    if (becauseIdx <= 0) return null;
+    final modPart = entry.substring(0, becauseIdx).trim();
+    final reasonPart = entry.substring(becauseIdx + 9).trim();
+    if (modPart.isEmpty || reasonPart.isEmpty) return null;
     final modName = modPart
         .replaceFirst(RegExp(r'\s+v?\d+\.\d+(?:\.\d+)*[^\s]*$'), '')
         .trim();
     final lowerReason = reasonPart.toLowerCase();
     final matched = matchLocalMod(modName);
 
-    // 1. 缺少必需前置
+    // 1. 缺少必需前置（或依赖的前置模组自身加载失败导致连带跳过）
     if (lowerReason.contains('requires mods which aren\'t installed') ||
-        lowerReason.contains('requires ') && lowerReason.contains('which isn\'t installed') ||
-        lowerReason.contains('needs the ')) {
+        (lowerReason.contains('requires ') &&
+            lowerReason.contains('which isn\'t installed')) ||
+        lowerReason.contains('needs the ') ||
+        lowerReason.contains('requires mods which couldn\'t be loaded') ||
+        (lowerReason.contains('requires ') &&
+            lowerReason.contains('which couldn\'t be loaded'))) {
+      final isDepLoadFailed = lowerReason.contains('couldn\'t be loaded');
       final deps = <String>[];
       final parenMatch = RegExp(r'\(([^)]+)\)').firstMatch(reasonPart);
       if (parenMatch != null) {
@@ -516,7 +774,7 @@ class SmapiLogAnalyzerService {
         }
       }
       final needsMatch = RegExp(
-        r"needs the '([^']+)' mod",
+        r"(?:needs|requires)\s+(?:the\s+)?'([^']+)'",
         caseSensitive: false,
       ).firstMatch(reasonPart);
       if (needsMatch != null && deps.isEmpty) {
@@ -528,8 +786,12 @@ class SmapiLogAnalyzerService {
       return SmapiLogIssue(
         type: SmapiLogIssueType.missingDependency,
         modName: modName,
-        zhTitle: '缺少前置模组：$depText',
-        zhAdvice: '安装并启用缺失的前置模组后即可正常加载，或暂时禁用该模组。',
+        zhTitle: isDepLoadFailed
+            ? '依赖的前置加载失败（连带跳过）：$depText'
+            : '缺少前置模组：$depText',
+        zhAdvice: isDepLoadFailed
+            ? '你已安装了「$depText」，但该前置自身启动失败（常见于 PC 专属 .dll 或版本过期），导致本模组被连带跳过；请先修复或更新「$depText」。'
+            : '安装并启用缺失的前置模组后即可正常加载（若刚刚装好，重进一次游戏 SMAPI 才会刷新日志），或暂时禁用该模组。',
         rawMessage: entry,
         missingDepIds: deps,
         matchedFolderName: matched?.folderName,
@@ -537,16 +799,25 @@ class SmapiLogAnalyzerService {
       );
     }
 
-    // 2. 版本不兼容 / 过期失效
+    // 2. 版本不兼容 / C# DLL 插件在手机端不兼容 / 过期失效
     if (lowerReason.contains('no longer compatible') ||
         lowerReason.contains('not compatible') ||
         lowerReason.contains('requires smapi') ||
-        lowerReason.contains('update this mod')) {
+        lowerReason.contains('update this mod') ||
+        lowerReason.contains('dll couldn\'t be loaded') ||
+        lowerReason.contains('couldn\'t load its dll') ||
+        lowerReason.contains('unsupported platform')) {
+      final isDllCompat = lowerReason.contains('dll') ||
+          lowerReason.contains('unsupported platform');
       return SmapiLogIssue(
         type: SmapiLogIssueType.incompatible,
         modName: modName,
-        zhTitle: '模组版本过期或与当前 1.6 / SMAPI 不兼容',
-        zhAdvice: '请前往原 MOD 查看是否有 1.6 新版，若已停更建议直接禁用卸载。',
+        zhTitle: isDllCompat
+            ? 'C# 代码插件 (.dll) 与当前手机版/SMAPI 不兼容'
+            : '模组版本过期或与当前 1.6 / SMAPI 不兼容',
+        zhAdvice: isDllCompat
+            ? '该模组包含仅适配电脑端或旧版 SMAPI 的 .dll 代码插件，手机版无法直接加载；建议查找手机适配版或直接卸载。'
+            : '请前往原 MOD 查看是否有 1.6 新版，若已停更建议直接禁用卸载。',
         rawMessage: entry,
         matchedFolderName: matched?.folderName,
         matchedEnabled: matched?.enabled,
@@ -567,15 +838,22 @@ class SmapiLogAnalyzerService {
       );
     }
 
-    // 4. 缺少 manifest.json / 空文件夹 / 纯图片替换包被当普通模组装进去了
+    // 4. 缺少 manifest.json / 空文件夹 / Portraiture 肖像包或纯图片替换补丁被放进了 Mods 根目录
     if (lowerReason.contains('none of them are manifest.json') ||
         lowerReason.contains('empty folder') ||
+        lowerReason.contains('it\'s empty') ||
         lowerReason.contains('manifest.json')) {
+      final isEmptyDir = lowerReason.contains('empty folder') ||
+          lowerReason.contains('it\'s empty');
       return SmapiLogIssue(
         type: SmapiLogIssueType.invalidStructure,
         modName: modName,
-        zhTitle: '文件夹内缺少有效的 manifest.json',
-        zhAdvice: '这可能是纯图片/资源替换补丁、解压套娃过深或损坏的压缩包；建议删除后用星露谷NW重新安装。',
+        zhTitle: isEmptyDir
+            ? '空文件夹（内部无任何模组文件）'
+            : '目录结构错误（缺少 manifest.json）',
+        zhAdvice: isEmptyDir
+            ? '该文件夹是空的，直接在「本地模组」里卸载删掉即可。'
+            : '通常是 Portraiture 高清立绘包或纯图片替换补丁被直接装进了 Mods 根目录（或旧版本遗留）。请在「本地模组」卸载掉这个放错位置的文件夹，再到「下载管理」重新点「装入 SMAPI」，软件会自动把它装进 Portraiture/Portraits 或精准替换进目标主 MOD！',
         rawMessage: entry,
         matchedFolderName: matched?.folderName,
         matchedEnabled: matched?.enabled,

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -288,10 +289,22 @@ class AppUpdateService extends ChangeNotifier {
     return File(savePath);
   }
 
+  /// 将 PowerShell 脚本文本编码为 UTF-16LE Base64（专供 powershell.exe -EncodedCommand，彻底免疫路径引号/中文/BOM）
+  @visibleForTesting
+  static String encodePowerShellUtf16Base64(String script) {
+    final units = script.codeUnits;
+    final bytes = <int>[];
+    for (final u in units) {
+      bytes.add(u & 0xFF);
+      bytes.add((u >> 8) & 0xFF);
+    }
+    return base64Encode(bytes);
+  }
+
   /// 构造安全稳健的 Windows 原地覆盖更新 PowerShell 脚本：
-  /// 1. 全部路径集中单引号双写转义，彻底兼容含英文单引号（如 zo'o）、中文、空格的路径；
-  /// 2. 精确等待旧进程 PID 退出释放 DLL 文件锁，解压失败自动重试 3 次；
-  /// 3. 覆盖完毕后自动重启新版，异常则打开资源管理器选中已下载的 ZIP。
+  /// 1. 全部路径单引号双写转义且全链路使用 -LiteralPath，彻底兼容单引号（zo'o）、方括号、中文与空格；
+  /// 2. 精确等待旧进程 PID 退出释放 DLL 文件锁（超时强杀兜底），先解压至纯英文临时目录再逐项覆盖重试 5 次；
+  /// 3. 全程记录诊断日志至 %TEMP%\stardewnw_last_update.log；覆盖完毕自动重启新版，异常则打开资源管理器选中 ZIP。
   @visibleForTesting
   static String buildWindowsUpdaterScript({
     required String zipPath,
@@ -310,35 +323,63 @@ class AppUpdateService extends ChangeNotifier {
 \$dir = $qDir
 \$exe = $qExe
 \$oldPid = $currentPid
+\$log = Join-Path \$env:TEMP 'stardewnw_last_update.log'
+
+function Write-UpdLog([string]\$m) {
+  Add-Content -LiteralPath \$log -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + \$m) -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+Set-Content -LiteralPath \$log -Value ("[START] updaterPid=\$PID oldPid=\$oldPid dir=\$dir") -Encoding UTF8 -ErrorAction SilentlyContinue
 
 try {
   Wait-Process -Id \$oldPid -Timeout 15 -ErrorAction SilentlyContinue
 } catch {}
-Start-Sleep -Milliseconds 600
+try {
+  \$still = Get-Process -Id \$oldPid -ErrorAction SilentlyContinue
+  if (\$still) {
+    Stop-Process -Id \$oldPid -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
+  }
+} catch {}
+Start-Sleep -Milliseconds 500
 
+\$stage = Join-Path \$env:TEMP ("stardewnw_stage_" + [guid]::NewGuid().ToString("N"))
 \$ok = \$false
-for (\$attempt = 1; \$attempt -le 3; \$attempt++) {
+for (\$attempt = 1; \$attempt -le 5; \$attempt++) {
   try {
-    Expand-Archive -LiteralPath \$zip -DestinationPath \$dir -Force
+    if (Test-Path -LiteralPath \$stage) {
+      Remove-Item -LiteralPath \$stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Expand-Archive -LiteralPath \$zip -DestinationPath \$stage -Force
+    Get-ChildItem -LiteralPath \$stage -Force | ForEach-Object {
+      Copy-Item -LiteralPath \$_.FullName -Destination \$dir -Recurse -Force
+    }
     \$ok = \$true
+    Write-UpdLog "Overwrite succeeded on attempt \$attempt"
     break
   } catch {
+    Write-UpdLog ("Attempt \$attempt failed: " + \$_.Exception.Message)
     Start-Sleep -Seconds 1
   }
 }
+if (Test-Path -LiteralPath \$stage) {
+  Remove-Item -LiteralPath \$stage -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if (\$ok) {
-  Start-Process -FilePath \$exe
+  Write-UpdLog "Relaunching \$exe"
+  Start-Process -FilePath \$exe -WorkingDirectory \$dir
 } else {
+  Write-UpdLog "Fallback to explorer select zip"
   Start-Process explorer.exe -ArgumentList @('/select,', \$zip)
 }
-Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 ''';
   }
 
   /// Windows 端自动原地覆盖升级：
-  /// 若当前程序目录可写，则在临时目录生成静默升级脚本，退出当前旧进程后自动解压覆盖并重启新版；
-  /// 若在只读受保护目录，则优雅回退打开资源管理器选中新版 ZIP。
+  /// 严禁使用 Dart `ProcessStartMode.detached` 直接启动 `powershell.exe`（Windows 下 DETACHED_PROCESS
+  /// 会令 PowerShell 5.1 静默退出一行不跑）；改为通过 `Process.run` 调用原生 `Start-Process` 创建
+  /// 彻底独立的隐藏后台 PowerShell 子进程，并以 UTF-16LE Base64 `-EncodedCommand` 传递更新脚本。
   Future<bool> _tryWindowsInPlaceSelfUpdate(String zipPath) async {
     try {
       final exePath = Platform.resolvedExecutable;
@@ -352,31 +393,33 @@ Remove-Item -LiteralPath \$MyInvocation.MyCommand.Path -Force -ErrorAction Silen
       await probe.writeAsString('ok');
       await probe.delete();
 
-      final tempDir = await getTemporaryDirectory();
-      final scriptFile = File(p.join(tempDir.path, 'stardewnw_updater.ps1'));
       final psScript = buildWindowsUpdaterScript(
         zipPath: zipPath,
         appDir: appDir,
         exePath: exePath,
         currentPid: pid,
       );
-      // 写入带 UTF-8 BOM 的脚本，确保 Windows PowerShell 5.1 对含中文与单引号路径 100% 正常解析
-      await scriptFile.writeAsString('\uFEFF$psScript');
+      final encoded = encodePowerShellUtf16Base64(psScript);
 
-      await Process.start(
+      final launcherRes = await Process.run(
         'powershell.exe',
         [
           '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
+          '-NonInteractive',
           '-WindowStyle',
           'Hidden',
-          '-File',
-          scriptFile.path,
+          '-Command',
+          "Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','$encoded')",
         ],
-        mode: ProcessStartMode.detached,
       );
-      Future.delayed(const Duration(milliseconds: 400), () => exit(0));
+      if (launcherRes.exitCode != 0) {
+        AppLogService.instance.warn(
+          'Update',
+          'Windows 后台更新器拉起失败 (exit=${launcherRes.exitCode})：${launcherRes.stderr}',
+        );
+        return false;
+      }
+      Future.delayed(const Duration(milliseconds: 300), () => exit(0));
       return true;
     } catch (e) {
       AppLogService.instance.warn('Update', 'Windows 自动原地更新回退手动模式：$e');

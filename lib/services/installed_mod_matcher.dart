@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../models/mod_models.dart';
 import 'android_storage_service.dart';
+import 'local_mod_health_service.dart';
 import 'mod_localization_service.dart';
 import 'settings_service.dart';
 
@@ -147,18 +148,39 @@ class InstalledModMatcher {
       await for (final entity in root.list(followLinks: false)) {
         if (entity is! Directory) continue;
         final folderName = p.basename(entity.path);
+        if (folderName.startsWith('.stardewnw_deleted_') ||
+            folderName.startsWith('.stardewnw_staging_') ||
+            folderName == '.stardewnw_trash') {
+          continue;
+        }
         final enabled = !folderName.startsWith('.');
         final manifest = await _readManifestRecursive(entity, depth: 0);
         final probe = await ModLocalizationService.probeLocalDirectory(entity);
+        dynamic readRawCi(String key) {
+          if (manifest == null) return null;
+          if (manifest.containsKey(key)) return manifest[key];
+          final kl = key.toLowerCase();
+          for (final entry in manifest.entries) {
+            if (entry.key.toLowerCase() == kl) return entry.value;
+          }
+          return null;
+        }
+
+        final mName = readRawCi('Name')?.toString().trim();
+        final rawVer = LocalModHealthService.normalizeManifestVersion(
+          readRawCi('Version'),
+        );
+        final mUid = readRawCi('UniqueID')?.toString().trim();
         found.add(
           InstalledModSnapshot(
             folderName: folderName,
-            name: manifest?['Name']?.toString() ??
-                (enabled ? folderName : folderName.substring(1)),
-            version: manifest?['Version']?.toString() ?? '',
+            name: (mName != null && mName.isNotEmpty)
+                ? mName
+                : (enabled ? folderName : folderName.substring(1)),
+            version: rawVer == '-' ? '' : rawVer,
             nexusId: _extractNexusId(manifest),
             enabled: enabled,
-            uniqueId: manifest?['UniqueID']?.toString() ?? '',
+            uniqueId: mUid ?? '',
             probe: probe,
           ),
         );
@@ -242,14 +264,18 @@ class InstalledModMatcher {
     }
 
     // 4. 第三优先级：结合「下载管理」记录（已安装 / 已下载待装入）
+    // 注：若已实锤扫描本地目录且目录已完全清空，绝不把旧下载记录谎报成「已安装」，而是提示为待装入或未安装
     if (req.modId != null && req.modId! > 0) {
-      if (installedDownloadModIds.contains(req.modId)) {
+      final diskConfirmedEmpty =
+          localScan.scannedDirectory && localScan.mods.isEmpty;
+      if (!diskConfirmedEmpty && installedDownloadModIds.contains(req.modId)) {
         return const RequirementMatchResult(
           state: RequirementInstallState.installed,
           sourceHint: '已通过星露谷NW下载并安装',
         );
       }
-      if (downloadedPendingModIds.contains(req.modId)) {
+      if (downloadedPendingModIds.contains(req.modId) ||
+          (diskConfirmedEmpty && installedDownloadModIds.contains(req.modId))) {
         return const RequirementMatchResult(
           state: RequirementInstallState.downloadedPendingInstall,
           sourceHint: '压缩包已下载完成，点右侧前往下载管理一键装入游戏',
@@ -301,7 +327,15 @@ class InstalledModMatcher {
 
   static int _extractNexusId(Map<String, dynamic>? manifest) {
     if (manifest == null) return 0;
-    final keys = manifest['UpdateKeys'];
+    dynamic keys = manifest['UpdateKeys'];
+    if (keys == null) {
+      for (final e in manifest.entries) {
+        if (e.key.toLowerCase() == 'updatekeys') {
+          keys = e.value;
+          break;
+        }
+      }
+    }
     if (keys is! List) return 0;
     final reg = RegExp(r'nexus\s*:\s*(\d+)', caseSensitive: false);
     for (final k in keys) {

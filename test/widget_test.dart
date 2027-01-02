@@ -2298,5 +2298,587 @@ Fixed a crash in 1.6.
         await tmpDir.delete(recursive: true);
       }
     });
+
+    test('新版 N 网无扩展名 UUID ZIP 文件可按文件头魔数直走纯 Dart 解压而不触发 7z 误判', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_uuidzip_');
+      try {
+        final arch = Archive()
+          ..addFile(
+            ArchiveFile(
+              'Parchment/manifest.json',
+              42,
+              '{"Name":"Parchment","UniqueID":"PE.Parch"}'.codeUnits,
+            ),
+          )
+          ..addFile(
+            ArchiveFile('Parchment/Parchment.dll', 4, [1, 2, 3, 4]),
+          );
+        // 故意模仿新版 N 网 CDN 无扩展名 UUID 缓存文件名
+        final uuidFile = File(
+          p.join(tmpDir.path, '6b_5c_35_6b5c353b-8a4b-454d-abbe-0252796b9e33'),
+        );
+        await uuidFile.writeAsBytes(ZipEncoder().encode(arch)!);
+
+        final staging =
+            await AssetPatchService.extractArchiveToStagingDir(uuidFile.path);
+        try {
+          expect(
+            await File(p.join(staging.path, 'Parchment', 'manifest.json')).exists(),
+            isTrue,
+          );
+          expect(
+            await File(p.join(staging.path, 'Parchment', 'Parchment.dll')).exists(),
+            isTrue,
+          );
+        } finally {
+          if (await staging.exists()) await staging.delete(recursive: true);
+        }
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('嵌套多子包 MOD 覆盖更新时能精准定位原组件子目录覆写 manifest.json 且保留用户 config.json', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_nestupd_');
+      try {
+        final modsDir = Directory(p.join(tmpDir.path, 'Mods'));
+        final oldCpDir = Directory(p.join(modsDir.path, 'BigPack', '[CP] BigPack'));
+        final oldFtmDir = Directory(p.join(modsDir.path, 'BigPack', '[FTM] BigPack'));
+        await oldCpDir.create(recursive: true);
+        await oldFtmDir.create(recursive: true);
+
+        await File(p.join(oldCpDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"BigPack CP","UniqueID":"Dev.BigPack.CP","Version":"1.0.0"}',
+        );
+        await File(p.join(oldCpDir.path, 'config.json')).writeAsString(
+          '{"MyCustomOption":true}',
+        );
+        await File(p.join(oldFtmDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"BigPack FTM","UniqueID":"Dev.BigPack.FTM","Version":"1.0.0"}',
+        );
+
+        // 1. 探测本地目录：每个子包的 UniqueID 均能精确定位到其子目录相对路径
+        final probe = await ModLocalizationService.probeLocalDirectory(
+          Directory(p.join(modsDir.path, 'BigPack')),
+        );
+        expect(probe.subdirForUniqueId('Dev.BigPack.CP'), '[CP] BigPack');
+        expect(probe.subdirForUniqueId('Dev.BigPack.FTM'), '[FTM] BigPack');
+
+        // 2. 模拟新版压缩包解压后的暂存目录（v1.2.0）
+        final stagingDir = Directory(p.join(tmpDir.path, 'staging'));
+        final newCpDir = Directory(p.join(stagingDir.path, 'BigPack_1.2.0', '[CP] BigPack'));
+        final newFtmDir = Directory(p.join(stagingDir.path, 'BigPack_1.2.0', '[FTM] BigPack'));
+        await newCpDir.create(recursive: true);
+        await newFtmDir.create(recursive: true);
+        await File(p.join(newCpDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"BigPack CP","UniqueID":"Dev.BigPack.CP","Version":"1.2.0"}',
+        );
+        await File(p.join(newFtmDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"BigPack FTM","UniqueID":"Dev.BigPack.FTM","Version":"1.2.0"}',
+        );
+
+        final pkgs = await AssetPatchService.inspectStagingModPackages(stagingDir);
+        expect(pkgs.length, 2);
+
+        for (final pkg in pkgs) {
+          final subdir = probe.subdirForUniqueId(pkg.uniqueId);
+          await AssetPatchService.mergeModPackageIntoExisting(
+            modsDir: modsDir.path,
+            stagingDir: stagingDir,
+            pkg: pkg,
+            targetModFolder: 'BigPack',
+            targetSubdir: subdir,
+          );
+        }
+
+        // 3. 验证顶层未被错层污染，两个子目录里的 manifest.json 均已升级为 1.2.0，且用户 config.json 完整保留
+        expect(await File(p.join(modsDir.path, 'BigPack', 'manifest.json')).exists(), isFalse);
+        expect(
+          await File(p.join(oldCpDir.path, 'manifest.json')).readAsString(),
+          contains('"1.2.0"'),
+        );
+        expect(
+          await File(p.join(oldFtmDir.path, 'manifest.json')).readAsString(),
+          contains('"1.2.0"'),
+        );
+        expect(
+          await File(p.join(oldCpDir.path, 'config.json')).readAsString(),
+          contains('"MyCustomOption":true'),
+        );
+        expect(LocalModHealthService.isRemoteVersionNewer('1.2.0', '1.2.0'), isFalse);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('查 MOD 更新防误报：同页可选补丁(Mizu畜牧/卡洛琳肖像)、模糊猜ID、SMAPI权威判定与modFiles二次核验均不误报', () {
+      // 1. 兼容 SMAPI 旧式对象格式 Version
+      expect(
+        LocalModHealthService.normalizeManifestVersion({
+          'MajorVersion': 2,
+          'MinorVersion': 5,
+          'PatchVersion': 17,
+        }),
+        '2.5.17',
+      );
+      expect(
+        LocalModHealthService.normalizeManifestVersion({
+          'majorVersion': 1,
+          'minorVersion': 6,
+          'patchVersion': 0,
+          'prereleaseTag': 'beta.2',
+        }),
+        '1.6.0-beta.2',
+      );
+
+      final inputs = [
+        // 场景 A：Mizu 主包已是最新 1.0.6 + 同页 Animal Husbandry 可选补丁 1.0.1（即便写了同 Nexus ID 也绝不误报）
+        const LocalModHealthInput(
+          folderName: 'MizuCapybara',
+          name: "Mizu's Capybara",
+          version: '1.0.6',
+          uniqueId: 'Mizu.Capybara',
+          effectiveNexusId: 46817,
+          manifestNexusId: 46817,
+          enabled: true,
+        ),
+        const LocalModHealthInput(
+          folderName: 'MizuCapybara_AH',
+          name: "Mizu's Capybara - Animal Husbandry",
+          version: '1.0.1',
+          uniqueId: 'Mizu.Capybara.AH',
+          effectiveNexusId: 46817,
+          manifestNexusId: 46817,
+          enabled: true,
+        ),
+        // 场景 B：无 UpdateKeys 的肖像子包（effectiveNexusId 是模糊猜的 16220，但 manifestNexusId 为 0）绝不盲目查更新
+        const LocalModHealthInput(
+          folderName: 'CarolinePortrait',
+          name: 'Childhood Sweetheart Caroline - Portrait',
+          version: '1.0.0',
+          uniqueId: 'sorkrim.CSC.Portrait',
+          effectiveNexusId: 16220,
+          manifestNexusId: 0,
+          enabled: true,
+        ),
+        // 场景 C：作者忘了改 manifest.json，但 SMAPI 官方权威返回无更新 -> 信任 SMAPI，不误报
+        const LocalModHealthInput(
+          folderName: 'AuthorForgotBump',
+          name: 'Author Forgot Bump',
+          version: '2.0.0',
+          uniqueId: 'Dev.ForgotBump',
+          effectiveNexusId: 99999,
+          manifestNexusId: 99999,
+          enabled: true,
+        ),
+        // 场景 D：网页标称版本写高了（2.1.0），但真实 MAIN 文件还是 2.0.0 -> modFiles 二次核验淘汰
+        const LocalModHealthInput(
+          folderName: 'WrongPageVer',
+          name: 'Wrong Page Ver',
+          version: '2.0.0',
+          uniqueId: 'Dev.WrongPageVer',
+          effectiveNexusId: 88888,
+          manifestNexusId: 88888,
+          enabled: true,
+        ),
+        // 场景 E：真正存在新版更新（1.0.2 -> 1.0.3）-> 精准检出
+        const LocalModHealthInput(
+          folderName: 'AlmanacEvent',
+          name: 'Almanac Series - Event',
+          version: '1.0.2',
+          uniqueId: 'Dev.AlmanacEvent',
+          effectiveNexusId: 58099,
+          manifestNexusId: 58099,
+          enabled: true,
+        ),
+      ];
+
+      final briefs = <int,
+          ({
+            int modId,
+            String name,
+            String version,
+            String categoryName,
+            DateTime? updatedAt,
+          })>{
+        46817: (
+          modId: 46817,
+          name: "Mizu's Capybara",
+          version: '1.0.6',
+          categoryName: 'Livestock and Animals',
+          updatedAt: DateTime(2026, 9, 9),
+        ),
+        16220: (
+          modId: 16220,
+          name: 'Childhood Sweetheart Caroline (Overhaul)',
+          version: '2.2.6',
+          categoryName: 'Characters',
+          updatedAt: DateTime(2026, 11, 23),
+        ),
+        99999: (
+          modId: 99999,
+          name: 'Author Forgot Bump',
+          version: '2.0.1',
+          categoryName: 'Gameplay Mechanics',
+          updatedAt: DateTime(2026, 8, 1),
+        ),
+        88888: (
+          modId: 88888,
+          name: 'Wrong Page Ver',
+          version: '2.1.0',
+          categoryName: 'Gameplay Mechanics',
+          updatedAt: DateTime(2026, 8, 1),
+        ),
+        58099: (
+          modId: 58099,
+          name: 'Almanac Series - Event',
+          version: '1.0.3',
+          categoryName: 'User Interface',
+          updatedAt: DateTime(2027, 1, 1),
+        ),
+      };
+
+      final smapiOfficial = <String, SmapiOfficialUpdateResult>{
+        'dev.forgotbump': const SmapiOfficialUpdateResult(
+          uniqueId: 'Dev.ForgotBump',
+          authoritative: true,
+          suggestedVersion: null,
+        ),
+      };
+
+      final cands = LocalModHealthService.computeAvailableUpdates(
+        localMods: inputs,
+        remoteBriefs: briefs,
+        smapiOfficialResults: smapiOfficial,
+      );
+      expect(cands.containsKey('MizuCapybara_AH'), isFalse);
+      expect(cands.containsKey('CarolinePortrait'), isFalse);
+      expect(cands.containsKey('AuthorForgotBump'), isFalse);
+      expect(cands.containsKey('WrongPageVer'), isTrue);
+      expect(cands.containsKey('AlmanacEvent'), isTrue);
+
+      final verified = LocalModHealthService.verifyUpdatesAgainstModFiles(
+        candidates: cands,
+        modsByFolder: {for (final e in inputs) e.folderName: e},
+        modFilesByNexusId: {
+          88888: const [
+            ModFile(
+              fileId: 1,
+              name: 'Wrong Page Ver Main',
+              version: '2.0.0',
+              category: 'MAIN',
+              sizeInBytes: 1000,
+              uploadedTimestamp: 1700000000,
+              description: '',
+              isPrimary: true,
+              uri: 'main.zip',
+            ),
+          ],
+          58099: const [
+            ModFile(
+              fileId: 2,
+              name: 'Almanac Event 1.0.3',
+              version: '1.0.3',
+              category: 'MAIN',
+              sizeInBytes: 1000,
+              uploadedTimestamp: 1798761600,
+              description: '',
+              isPrimary: true,
+              uri: 'almanac.zip',
+            ),
+          ],
+        },
+      );
+      expect(verified.keys.toList(), ['AlmanacEvent']);
+      expect(verified['AlmanacEvent']?.remoteVersion, '1.0.3');
+    });
+
+    test('覆盖式旧版汉化包合并入新版主 MOD 时，preserveManifest=true 保留主 MOD 新版本号不倒退', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_zhver_');
+      try {
+        final modsDir = Directory(p.join(tmpDir.path, 'Mods'));
+        final mainDir = Directory(p.join(modsDir.path, 'RobinMod'));
+        await mainDir.create(recursive: true);
+        await File(p.join(mainDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"Robin","UniqueID":"Dev.Robin","Version":"2.3.0"}',
+        );
+
+        final staging = Directory(p.join(tmpDir.path, 'staging'));
+        final zhDir = Directory(p.join(staging.path, 'RobinMod_ZH'));
+        await Directory(p.join(zhDir.path, 'i18n')).create(recursive: true);
+        await File(p.join(zhDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"Robin","UniqueID":"Dev.Robin","Version":"2.0.0"}',
+        );
+        await File(p.join(zhDir.path, 'i18n', 'zh.json')).writeAsString('{"hi":"你好"}');
+
+        final pkgs = await AssetPatchService.inspectStagingModPackages(staging);
+        expect(pkgs.length, 1);
+        await AssetPatchService.mergeModPackageIntoExisting(
+          modsDir: modsDir.path,
+          stagingDir: staging,
+          pkg: pkgs.first,
+          targetModFolder: 'RobinMod',
+          preserveManifest: true,
+        );
+        // 汉化已成功写入，且主 MOD 的 manifest.json 版本号保持 2.3.0 未被旧版汉化包倒退为 2.0.0
+        expect(await File(p.join(mainDir.path, 'i18n', 'zh.json')).exists(), isTrue);
+        expect(
+          await File(p.join(mainDir.path, 'manifest.json')).readAsString(),
+          contains('"2.3.0"'),
+        );
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('红字崩溃急救箱对照当前硬盘模组自动核销已卸载/已禁用/前置已补齐的历史报错与过期更新提示', () {
+      const sampleLog = '''
+[12:01:00 INFO  SMAPI] SMAPI 4.1.10 with Stardew Valley 1.6.15 on Android
+[12:01:02 INFO  SMAPI] Loaded 3 mods:
+[12:01:03 ERROR SMAPI] Skipped mods
+[12:01:03 ERROR SMAPI] --------------------------------------------------
+[12:01:03 ERROR SMAPI]    These mods could not be added to your game.
+[12:01:03 ERROR SMAPI]    - DeletedMod 1.0.0 because it's no longer compatible.
+[12:01:03 ERROR SMAPI]    - DisabledMod 1.0.0 because it's no longer compatible.
+[12:01:03 ERROR SMAPI]    - FixedDepMod 1.0.0 because it requires mods which aren't installed (spacechase0.SpaceCore).
+[12:01:03 ERROR SMAPI]    - StillBrokenMod 1.0.0 because it's no longer compatible.
+[12:01:05 ALERT SMAPI] You can update 2 mods:
+[12:01:05 ALERT SMAPI]    DeletedMod 1.2.0: https://www.nexusmods.com/stardewvalley/mods/111 (you have 1.0.0)
+[12:01:05 ALERT SMAPI]    UpgradedMod 2.0.0: https://www.nexusmods.com/stardewvalley/mods/222 (you have 1.5.0)
+[12:02:10 ERROR DeletedMod] Mod crashed on tick: System.NullReferenceException
+''';
+      final report = SmapiLogAnalyzerService.analyzeLogText(
+        sampleLog,
+        hasLocalModsSnapshot: true,
+        installedMods: const [
+          LocalModHealthInput(
+            folderName: '.DisabledMod',
+            name: 'DisabledMod',
+            version: '1.0.0',
+            uniqueId: 'Dev.DisabledMod',
+            effectiveNexusId: 0,
+            enabled: false,
+          ),
+          LocalModHealthInput(
+            folderName: 'FixedDepMod',
+            name: 'FixedDepMod',
+            version: '1.0.0',
+            uniqueId: 'Dev.FixedDepMod',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'SpaceCore',
+            name: 'SpaceCore',
+            version: '1.27.0',
+            uniqueId: 'spacechase0.SpaceCore',
+            effectiveNexusId: 1348,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'StillBrokenMod',
+            name: 'StillBrokenMod',
+            version: '1.0.0',
+            uniqueId: 'Dev.StillBrokenMod',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'UpgradedMod',
+            name: 'UpgradedMod',
+            version: '2.0.0',
+            uniqueId: 'Dev.UpgradedMod',
+            effectiveNexusId: 222,
+            enabled: true,
+          ),
+        ],
+      );
+
+      // 仅 StillBrokenMod 仍留在活跃异常区，DeletedMod(2条)/DisabledMod/FixedDepMod 全部自动归档至 resolvedIssues
+      expect(report.issues.length, 1);
+      expect(report.issues.first.modName, 'StillBrokenMod');
+      expect(report.resolvedIssues.length, 4);
+      expect(
+        report.resolvedIssues.where((r) => r.resolvedReason == '该模组已从本机卸载').length,
+        2,
+      );
+      expect(
+        report.resolvedIssues.any((r) => r.resolvedReason == '该模组目前已禁用'),
+        isTrue,
+      );
+      expect(
+        report.resolvedIssues.any((r) => r.resolvedReason == '所需前置已补装并启用'),
+        isTrue,
+      );
+      // 日志里的可更新提示也自动剔除了已卸载的 DeletedMod 与已升到 2.0.0 的 UpgradedMod
+      expect(report.updateHints, isEmpty);
+      expect(report.filteredOutUpdateHintsCount, 2);
+    });
+
+    test('卸载或清空本地模组后，SettingsService 同步复位下载管理的已安装标记', () async {
+      SharedPreferences.setMockInitialValues({});
+      final svc = SettingsService();
+      await svc.init();
+      await svc.addDownloadRecord(
+        DownloadedModRecord(
+          modId: 1915,
+          modName: 'Content Patcher',
+          fileName: 'ContentPatcher-2.9.1.zip',
+          localPath: '/tmp/cp.zip',
+          downloadedAt: DateTime(2027, 1, 2),
+          installed: true,
+        ),
+      );
+      await svc.addDownloadRecord(
+        DownloadedModRecord(
+          modId: 1348,
+          modName: 'SpaceCore',
+          fileName: 'SpaceCore-1.27.zip',
+          localPath: '/tmp/sc.zip',
+          downloadedAt: DateTime(2027, 1, 2),
+          installed: true,
+        ),
+      );
+
+      await svc.markUninstalledForMod(
+        nexusId: 1915,
+        modName: 'Content Patcher',
+        folderName: 'ContentPatcher',
+      );
+      expect(svc.downloads.firstWhere((d) => d.modId == 1915).installed, isFalse);
+      expect(svc.downloads.firstWhere((d) => d.modId == 1348).installed, isTrue);
+
+      await svc.markAllUninstalled();
+      expect(svc.downloads.every((d) => !d.installed), isTrue);
+    });
+
+    test('红字急救箱绝不把 Skipped mods 紧随其后的 INFO Patched game code / Changed save serializer 正常模组误判为红字', () {
+      const realSmapiLog = '''
+[16:10:00 INFO  SMAPI] SMAPI 4.1.10 with Stardew Valley 1.6.15 on Android
+[16:10:02 INFO  SMAPI] Loaded 100 mods:
+[16:10:03 ERROR SMAPI] Skipped mods
+[16:10:03 ERROR SMAPI] --------------------------------------------------
+[16:10:03 ERROR SMAPI]    These mods could not be added to your game.
+
+[16:10:03 ERROR SMAPI]    - RealBrokenMod 1.0.0 because it's no longer compatible.
+[16:10:03 ERROR SMAPI]       Please check for a new version at https://smapi.io/mods
+
+[16:10:03 INFO  SMAPI] Patched game code
+[16:10:03 INFO  SMAPI] --------------------------------------------------
+[16:10:03 INFO  SMAPI]    These mods directly change the game code. They're more likely to cause errors or bugs in-game; if
+[16:10:03 INFO  SMAPI]    your game has issues, try removing these first. Otherwise you can ignore this message.
+
+[16:10:03 INFO  SMAPI]    - Automate
+[16:10:03 INFO  SMAPI]    - Content Patcher
+[16:10:03 INFO  SMAPI]    - Extra Machine Config
+[16:10:03 INFO  SMAPI]    - Generic Mod Config Menu
+[16:10:03 INFO  SMAPI]    - SpaceCore
+
+[16:10:03 INFO  SMAPI] Changed save serializer
+[16:10:03 INFO  SMAPI] --------------------------------------------------
+[16:10:03 INFO  SMAPI]    These mods change the save serializer.
+[16:10:03 INFO  SMAPI]    - SpaceCore
+[16:10:03 INFO  SMAPI]    - Custom Companions
+
+[16:10:04 TRACE SMAPI] Loaded 85 content packs:
+[16:10:04 TRACE SMAPI]    - SVE 1.15.11 by FlashShifter | for Content Patcher
+[16:10:04 TRACE SMAPI]    - Mizu's Capybara 1.0.6 by Mizu | for Content Patcher
+''';
+      final report = SmapiLogAnalyzerService.analyzeLogText(realSmapiLog);
+      // 必须精准只报出真正的 1 条 RealBrokenMod，绝不能把后面 Patched game code / Changed save serializer / Loaded content packs 里几十个正常模组当成红字！
+      expect(report.issues.length, 1);
+      expect(report.issues.first.modName, 'RealBrokenMod');
+      expect(report.issues.first.type, SmapiLogIssueType.incompatible);
+    });
+
+    test('AssetPatchService 能精准识别 Portraiture 纯 PNG 高清肖像包与 .xnb 原版包并生成 Portraits 子目录映射', () {
+      final portraitInspect = AssetPatchService.inspectArchiveEntries(const [
+        (path: "LT's portrait/Abigail.png", size: 20480),
+        (path: "LT's portrait/Haley.png", size: 20480),
+        (path: "LT's portrait/Robin.png", size: 20480),
+        (path: "LT's portrait/Sebastian_Winter.png", size: 20480),
+      ]);
+      expect(portraitInspect.isAssetPatch, isTrue);
+      expect(portraitInspect.isPortraiturePack, isTrue);
+      expect(portraitInspect.isXnbGameContentPatch, isFalse);
+
+      final mappings = AssetPatchService.buildPortraitureInstallMappings(
+        inspection: portraitInspect,
+        packFolderName: "LT's portrait",
+      );
+      expect(mappings.length, 4);
+      expect(mappings.first.targetRelPath, "Portraits/LT's portrait/Abigail.png");
+
+      final xnbInspect = AssetPatchService.inspectArchiveEntries(const [
+        (path: 'Portraits/Robin.xnb', size: 12000),
+        (path: 'Characters/Robin.xnb', size: 12000),
+      ]);
+      expect(xnbInspect.isAssetPatch, isTrue);
+      expect(xnbInspect.isPortraiturePack, isFalse);
+      expect(xnbInspect.isXnbGameContentPatch, isTrue);
+    });
+
+    test('红字急救箱能按模组显示名核销已装前置，同时识别“已装但前置自身加载失败”与 couldn\'t be loaded 连带跳过', () {
+      const sampleLog = '''
+[17:00:00 INFO  SMAPI] SMAPI 4.1.10 with Stardew Valley 1.6.15 on Android
+[17:00:01 INFO  SMAPI] Loaded 10 mods:
+[17:00:02 ERROR SMAPI] Skipped mods
+[17:00:02 ERROR SMAPI] --------------------------------------------------
+[17:00:02 ERROR SMAPI]    These mods could not be added to your game.
+[17:00:02 ERROR SMAPI]    - FixedContentPack 1.0.0 because it needs the 'Content Patcher' mod, which isn't installed.
+[17:00:02 ERROR SMAPI]    - BrokenCore 1.0.0 because its DLL couldn't be loaded.
+[17:00:02 ERROR SMAPI]    - VictimPack 1.0.0 because it requires mods which couldn't be loaded (Dev.BrokenCore).
+''';
+      final report = SmapiLogAnalyzerService.analyzeLogText(
+        sampleLog,
+        hasLocalModsSnapshot: true,
+        installedMods: const [
+          LocalModHealthInput(
+            folderName: 'ContentPatcher',
+            name: 'Content Patcher',
+            version: '2.9.1',
+            uniqueId: 'Pathoschild.ContentPatcher',
+            effectiveNexusId: 1915,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'FixedContentPack',
+            name: 'FixedContentPack',
+            version: '1.0.0',
+            uniqueId: 'Dev.FixedContentPack',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'BrokenCore',
+            name: 'BrokenCore',
+            version: '1.0.0',
+            uniqueId: 'Dev.BrokenCore',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'VictimPack',
+            name: 'VictimPack',
+            version: '1.0.0',
+            uniqueId: 'Dev.VictimPack',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+        ],
+      );
+
+      // FixedContentPack 缺的 'Content Patcher'（模组显示名）已在本地装好且未加载失败 -> 自动核销
+      expect(
+        report.resolvedIssues.any((r) => r.modName == 'FixedContentPack'),
+        isTrue,
+      );
+      // BrokenCore (DLL 不兼容) 与 VictimPack (因前置 BrokenCore 失败被连带跳过) 仍保留在活跃区且给出清晰中文原因
+      expect(report.issues.length, 2);
+      final dllIssue = report.issues.firstWhere((i) => i.modName == 'BrokenCore');
+      expect(dllIssue.zhTitle, contains('.dll'));
+      final victimIssue = report.issues.firstWhere((i) => i.modName == 'VictimPack');
+      expect(victimIssue.zhTitle, contains('加载失败'));
+    });
   });
 }
