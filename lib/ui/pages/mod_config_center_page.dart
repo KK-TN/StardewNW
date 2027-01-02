@@ -257,6 +257,15 @@ class _ModConfigCenterPageState extends State<ModConfigCenterPage> {
         throw Exception('底层写入返回失败，请检查目录或 Shizuku 权限');
       }
       setState(() {
+        _loadedDocs[folderName] = ModConfigDocument(
+          folderName: doc.folderName,
+          targetConfigRelPath: doc.targetConfigRelPath,
+          configFileExists: true,
+          hasSchema: doc.hasSchema,
+          hasBackup: doc.hasBackup || doc.configFileExists,
+          originalRootJson: doc.originalRootJson,
+          fields: doc.fields,
+        );
         _dirtyFolders.remove(folderName);
         _hasSavedAny = true;
         _saving = false;
@@ -301,6 +310,15 @@ class _ModConfigCenterPageState extends State<ModConfigCenterPage> {
         );
         if (ok) {
           okCount++;
+          _loadedDocs[folder] = ModConfigDocument(
+            folderName: doc.folderName,
+            targetConfigRelPath: doc.targetConfigRelPath,
+            configFileExists: true,
+            hasSchema: doc.hasSchema,
+            hasBackup: doc.hasBackup || doc.configFileExists,
+            originalRootJson: doc.originalRootJson,
+            fields: doc.fields,
+          );
           _dirtyFolders.remove(folder);
           _hasSavedAny = true;
         } else {

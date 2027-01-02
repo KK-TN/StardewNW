@@ -126,7 +126,7 @@ class NexusApiService {
     return ModPageResult(mods: list, totalCount: totalCount);
   }
 
-  /// 批量按 MOD 编号列表轻量查询官方原始分类名（单次请求查 25 个，用于本地模组精准对齐大厅分类）
+  /// 批量按 MOD 编号列表轻量查询官方原始分类名（采用 N 网官方原生 legacyMods 批量接口，单次查 25 个）
   Future<Map<int, String>> fetchModCategoriesByIds(List<int> modIds) async {
     final uniqueIds = modIds.where((id) => id > 0).toSet().toList();
     if (uniqueIds.isEmpty) return const {};
@@ -138,19 +138,12 @@ class NexusApiService {
         i,
         (i + batchSize) > uniqueIds.length ? uniqueIds.length : i + batchSize,
       );
-      final idOrFilters = chunk
-          .map((id) => '{ value: "$id", op: EQUALS }')
+      final idsArg = chunk
+          .map((id) => '{ gameId: $stardewGameId, modId: $id }')
           .join(', ');
       final query = '''
       query FetchModCategoriesBatch {
-        mods(
-          filter: {
-            op: AND
-            gameId: { value: "$stardewGameId", op: EQUALS }
-            filter: [{ op: OR, modId: [$idOrFilters] }]
-          }
-          count: ${chunk.length}
-        ) {
+        legacyMods(ids: [$idsArg], count: ${chunk.length}) {
           nodes {
             modId
             modCategory {
@@ -162,7 +155,8 @@ class NexusApiService {
       ''';
       try {
         final data = await _postGraphql(query);
-        final nodes = (data['mods']?['nodes'] as List<dynamic>?) ?? const [];
+        final nodes =
+            (data['legacyMods']?['nodes'] as List<dynamic>?) ?? const [];
         for (final node in nodes) {
           if (node is! Map<String, dynamic>) continue;
           final id = int.tryParse(node['modId']?.toString() ?? '') ?? 0;
@@ -178,7 +172,8 @@ class NexusApiService {
     return result;
   }
 
-  /// 批量按 MOD 编号列表轻量查询远端最新版本、更新时间、名称与分类（每批 25 个，用于本地模组一键查更新）
+  /// 批量按 MOD 编号列表轻量查询远端最新版本、更新时间、名称与分类
+  /// （采用 N 网官方原生 legacyMods 批量接口，每批 25 个且支持单批容灾，不因个别无效 ID 或单次网络抖动导致全盘失败）
   Future<
       Map<
           int,
@@ -201,24 +196,20 @@ class NexusApiService {
           DateTime? updatedAt,
         })>{};
     const batchSize = 25;
+    int successBatches = 0;
+    Object? firstError;
+
     for (int i = 0; i < uniqueIds.length; i += batchSize) {
       final chunk = uniqueIds.sublist(
         i,
         (i + batchSize) > uniqueIds.length ? uniqueIds.length : i + batchSize,
       );
-      final idOrFilters = chunk
-          .map((id) => '{ value: "$id", op: EQUALS }')
+      final idsArg = chunk
+          .map((id) => '{ gameId: $stardewGameId, modId: $id }')
           .join(', ');
       final query = '''
       query FetchModVersionsBatch {
-        mods(
-          filter: {
-            op: AND
-            gameId: { value: "$stardewGameId", op: EQUALS }
-            filter: [{ op: OR, modId: [$idOrFilters] }]
-          }
-          count: ${chunk.length}
-        ) {
+        legacyMods(ids: [$idsArg], count: ${chunk.length}) {
           nodes {
             modId
             name
@@ -231,20 +222,34 @@ class NexusApiService {
         }
       }
       ''';
-      final data = await _postGraphql(query);
-      final nodes = (data['mods']?['nodes'] as List<dynamic>?) ?? const [];
-      for (final node in nodes) {
-        if (node is! Map<String, dynamic>) continue;
-        final id = int.tryParse(node['modId']?.toString() ?? '') ?? 0;
-        if (id <= 0) continue;
-        result[id] = (
-          modId: id,
-          name: (node['name'] ?? '').toString().trim(),
-          version: (node['version'] ?? '').toString().trim(),
-          categoryName: (node['modCategory']?['name'] ?? '').toString().trim(),
-          updatedAt: DateTime.tryParse(node['updatedAt']?.toString() ?? ''),
-        );
+      try {
+        final data = await _postGraphql(query);
+        successBatches++;
+        final nodes =
+            (data['legacyMods']?['nodes'] as List<dynamic>?) ?? const [];
+        for (final node in nodes) {
+          if (node is! Map<String, dynamic>) continue;
+          final id = int.tryParse(node['modId']?.toString() ?? '') ?? 0;
+          if (id <= 0) continue;
+          result[id] = (
+            modId: id,
+            name: (node['name'] ?? '').toString().trim(),
+            version: (node['version'] ?? '').toString().trim(),
+            categoryName: (node['modCategory']?['name'] ?? '').toString().trim(),
+            updatedAt: DateTime.tryParse(node['updatedAt']?.toString() ?? ''),
+          );
+        }
+      } catch (e) {
+        firstError ??= e;
       }
+      // 多批次间微延迟，防止 100+ 模组连续并发触发 N 网限流
+      if (i + batchSize < uniqueIds.length) {
+        await Future<void>.delayed(const Duration(milliseconds: 180));
+      }
+    }
+
+    if (successBatches == 0 && firstError != null) {
+      throw firstError;
     }
     return result;
   }

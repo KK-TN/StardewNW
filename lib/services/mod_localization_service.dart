@@ -528,7 +528,7 @@ class ModLocalizationService {
               await walk(entity, depth + 1);
             }
           } else if (entity is File) {
-            if (lower == 'manifest.json' && depth <= 3) {
+            if (lower == 'manifest.json' && depth <= 4) {
               if (manifestRelPath.isEmpty && depth <= 1) {
                 manifestRelPath = relOf(entity.path);
                 if (await File('${entity.path}.stardewnw_orig').exists()) {
@@ -540,22 +540,39 @@ class ModLocalizationService {
                   await entity.readAsString(),
                 );
                 if (mObj != null) {
-                  final uid = (mObj['UniqueID'] ?? '').toString();
+                  dynamic readCi(Map<String, dynamic> m, String key) {
+                    if (m.containsKey(key)) return m[key];
+                    final kl = key.toLowerCase();
+                    for (final e in m.entries) {
+                      if (e.key.toLowerCase() == kl) return e.value;
+                    }
+                    return null;
+                  }
+
+                  final uid = (readCi(mObj, 'UniqueID') ?? '').toString();
                   addSelfUid(uid);
-                  final cpf = mObj['ContentPackFor'];
+                  final cpf = readCi(mObj, 'ContentPackFor');
                   if (cpf is Map) {
+                    final cpfMap = Map<String, dynamic>.from(cpf);
                     addDepUid(
-                      (cpf['UniqueID'] ?? '').toString(),
+                      (readCi(cpfMap, 'UniqueID') ?? '').toString(),
                       required: true,
                     );
                   }
-                  final deps = mObj['Dependencies'];
+                  final deps = readCi(mObj, 'Dependencies');
                   if (deps is List) {
                     for (final d in deps) {
                       if (d is Map) {
-                        final isReq = d['IsRequired'] != false;
+                        final dMap = Map<String, dynamic>.from(d);
+                        final rawReq = readCi(dMap, 'IsRequired');
+                        final isReq = rawReq == null
+                            ? true
+                            : (rawReq is bool
+                                ? rawReq
+                                : rawReq.toString().trim().toLowerCase() !=
+                                    'false');
                         addDepUid(
-                          (d['UniqueID'] ?? '').toString(),
+                          (readCi(dMap, 'UniqueID') ?? '').toString(),
                           required: isReq,
                         );
                       }
@@ -673,11 +690,36 @@ class ModLocalizationService {
     Map<String, String> zhNamesByKey = const {},
   }) {
     // 第一轮：找出全部启用态的「独立中文汉化包」，建立其依赖的 UniqueID 与目标核心关键词索引
+    // 严防误判：普通自带中文的 Content Patcher 美化/扩展模组只依赖框架，绝不能当成独立汉化包去碰瓷同系列兄弟模组！
+    const genericFrameworkUids = {
+      'pathoschild.contentpatcher',
+      'spacechase0.spacecore',
+      'spacechase0.genericmodconfigmenu',
+      'esca.farmtypemanager',
+      'peacefulend.alternativetextures',
+      'peacefulend.fashionsense',
+      'spacechase0.jsonassets',
+      'digus.mailframeworkmod',
+      'cherry.shoptileframework',
+      'peacefulend.customcompanions',
+      'cherry.expandedpreconditionsutility',
+      'esca.customnpcexclusions',
+      'aedenthorn.extramaplayers',
+      'sophie.calcifer',
+      'selph.extramachineconfig',
+      'digus.producerframeworkmod',
+      'spacechase0.dynamicgameassets',
+      'platonymous.toolkit',
+      'platonymous.tmxloader',
+    };
+
     final translationPacks = <({
+      String key,
       String name,
       String cleanTarget,
       Set<String> tokens,
       Set<String> depUniqueIdsLower,
+      bool isExplicitPack,
     })>[];
 
     bool isSelfPack(String name, String folder) {
@@ -688,21 +730,24 @@ class ModLocalizationService {
     for (final m in mods) {
       if (!m.enabled) continue;
       final packByName = isSelfPack(m.name, m.folderName);
+      final nonFrameworkDeps = m.probe.dependencyUniqueIds
+          .map((u) => u.trim().toLowerCase())
+          .where((u) => u.isNotEmpty && !genericFrameworkUids.contains(u))
+          .toSet();
       final packByZhContentAndDep = !packByName &&
           (m.probe.hasChineseI18n ||
               m.probe.defaultI18nHasChinese ||
               m.probe.contentHasChinese) &&
-          m.probe.dependencyUniqueIds.isNotEmpty;
+          nonFrameworkDeps.isNotEmpty;
       if (packByName || packByZhContentAndDep) {
         final target = _stripTranslationPackLabel('${m.name} ${m.folderName}');
         translationPacks.add((
+          key: m.key,
           name: m.name,
           cleanTarget: target,
           tokens: _extractMeaningfulTokens(target),
-          depUniqueIdsLower: m.probe.dependencyUniqueIds
-              .map((u) => u.trim().toLowerCase())
-              .where((u) => u.isNotEmpty && u != 'pathoschild.contentpatcher')
-              .toSet(),
+          depUniqueIdsLower: nonFrameworkDeps,
+          isExplicitPack: packByName,
         ));
       }
     }
@@ -759,6 +804,7 @@ class ModLocalizationService {
             .where((u) => u.isNotEmpty),
       };
       final matchedPack = _findMatchingInstalledTranslationPack(
+        modKey: m.key,
         modName: m.name,
         folderName: m.folderName,
         zhModName: zhNamesByKey[m.key] ?? '',
@@ -874,16 +920,19 @@ class ModLocalizationService {
   }
 
   static String? _findMatchingInstalledTranslationPack({
+    required String modKey,
     required String modName,
     required String folderName,
     required String zhModName,
     required Set<String> modUniqueIdsLower,
     required List<
         ({
+          String key,
           String name,
           String cleanTarget,
           Set<String> tokens,
           Set<String> depUniqueIdsLower,
+          bool isExplicitPack,
         })> packs,
   }) {
     if (packs.isEmpty) return null;
@@ -891,6 +940,7 @@ class ModLocalizationService {
     // 1. 最高置信度：独立汉化包在 manifest.json 的 Dependencies/ContentPackFor 或 content.json 的 HasMod 中显式引用了当前 MOD 的任意 UniqueID
     if (modUniqueIdsLower.isNotEmpty) {
       for (final pack in packs) {
+        if (pack.key == modKey) continue;
         for (final uid in modUniqueIdsLower) {
           if (pack.depUniqueIdsLower.contains(uid)) {
             return pack.name;
@@ -905,6 +955,11 @@ class ModLocalizationService {
     if (modTokens.isEmpty && cleanMod.isEmpty && cleanZh.isEmpty) return null;
 
     for (final pack in packs) {
+      if (pack.key == modKey) continue;
+      // 严防误匹配：只有名称里显式含 Chinese/中文/汉化 标记的真正独立汉化包，才允许走名称/词重合匹配；
+      // 普通带中文的兄弟 MOD 绝不可靠词重合误认成别的 MOD 的配套汉化包！
+      if (!pack.isExplicitPack) continue;
+
       if (cleanMod.length >= 5 &&
           pack.cleanTarget.length >= 5 &&
           (pack.cleanTarget.contains(cleanMod) ||

@@ -84,7 +84,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(12)
+            .version(13)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {

@@ -845,7 +845,7 @@ class SmapiFileService : ISmapiFileService.Stub {
                         walk(item, depth + 1)
                     }
                 } else if (item.isFile) {
-                    if (lower == "manifest.json" && depth <= 3) {
+                    if (lower == "manifest.json" && depth <= 4) {
                         if (depth <= 1 && manifestRelPath.isEmpty()) {
                             manifestRelPath = relOf(item)
                             if (File(item.absolutePath + ".stardewnw_orig").exists()) {
@@ -854,16 +854,61 @@ class SmapiFileService : ISmapiFileService.Stub {
                         }
                         val mObj = parseManifest(item)
                         if (mObj != null) {
-                            addSelfUid(mObj.optString("UniqueID"))
-                            mObj.optJSONObject("ContentPackFor")?.let {
-                                addDepUid(it.optString("UniqueID"), required = true)
+                            fun optStringCi(o: JSONObject, key: String): String {
+                                if (o.has(key)) return o.optString(key, "")
+                                val it = o.keys()
+                                while (it.hasNext()) {
+                                    val k = it.next()
+                                    if (k.equals(key, ignoreCase = true)) return o.optString(k, "")
+                                }
+                                return ""
                             }
-                            val deps = mObj.optJSONArray("Dependencies")
+
+                            fun optObjCi(o: JSONObject, key: String): JSONObject? {
+                                if (o.has(key)) return o.optJSONObject(key)
+                                val it = o.keys()
+                                while (it.hasNext()) {
+                                    val k = it.next()
+                                    if (k.equals(key, ignoreCase = true)) return o.optJSONObject(k)
+                                }
+                                return null
+                            }
+
+                            fun optArrCi(o: JSONObject, key: String): JSONArray? {
+                                if (o.has(key)) return o.optJSONArray(key)
+                                val it = o.keys()
+                                while (it.hasNext()) {
+                                    val k = it.next()
+                                    if (k.equals(key, ignoreCase = true)) return o.optJSONArray(k)
+                                }
+                                return null
+                            }
+
+                            fun isRequiredDep(d: JSONObject): Boolean {
+                                val it = d.keys()
+                                while (it.hasNext()) {
+                                    val k = it.next()
+                                    if (k.equals("IsRequired", ignoreCase = true)) {
+                                        val v = d.opt(k)
+                                        return when (v) {
+                                            is Boolean -> v
+                                            is String -> !v.trim().equals("false", ignoreCase = true)
+                                            else -> true
+                                        }
+                                    }
+                                }
+                                return true
+                            }
+
+                            addSelfUid(optStringCi(mObj, "UniqueID"))
+                            optObjCi(mObj, "ContentPackFor")?.let {
+                                addDepUid(optStringCi(it, "UniqueID"), required = true)
+                            }
+                            val deps = optArrCi(mObj, "Dependencies")
                             if (deps != null) {
                                 for (i in 0 until deps.length()) {
                                     deps.optJSONObject(i)?.let { d ->
-                                        val isReq = d.optBoolean("IsRequired", true)
-                                        addDepUid(d.optString("UniqueID"), required = isReq)
+                                        addDepUid(optStringCi(d, "UniqueID"), required = isRequiredDep(d))
                                     }
                                 }
                             }

@@ -176,12 +176,18 @@ class LocalModHealthService {
     'bouhm.npcmaplocations': KnownDependencyInfo('NPC Map Locations', 239),
   };
 
-  /// 不应报错的 SMAPI 自身内置伪依赖标识
+  /// 不应报错的 SMAPI 自身内置伪依赖与官方捆绑组件标识
   static const Set<String> _builtInFrameworkIds = {
     'smapi',
     'pathoschild.smapi',
     'stardewvalley',
     'concernedape.stardewvalley',
+    'smapi.consolecommands',
+    'smapi.savebackup',
+    'smapi.errorhandler',
+    'pathoschild.consolecommands',
+    'pathoschild.savebackup',
+    'pathoschild.errorhandler',
   };
 
   /// 解析 SMAPI / SemVer 版本号为可比较的结构（数字段 + 是否预发布 + 预发布标签）

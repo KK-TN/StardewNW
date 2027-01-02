@@ -2215,4 +2215,88 @@ Fixed a crash in 1.6.
       }
     });
   });
+
+  group('内测排雷回归测试（防同系列误判汉化包与 isRequired 大小写误报缺前置）', () {
+    test('同作者自带中文的 CP 兄弟模组绝不会被误判成另一模组的配套汉化包', () {
+      final audit = ModLocalizationService.auditInstalledMods(const [
+        (
+          key: 'Kitchen',
+          name: "(CR) Kisaa 的温馨乡村风厨房改造 ((CR) Kisaa's Cozy Rustic Kitchen)",
+          folderName: '(CR) Kisaa Cozy Rustic Kitchen',
+          nexusId: 30714,
+          enabled: true,
+          uniqueId: 'crystalinerose.Kitchen',
+          probe: LocalModI18nProbe(
+            hasContentJson: true,
+            contentHasChinese: false,
+            contentHasTextKeys: false,
+            dependencyUniqueIds: ['Pathoschild.ContentPatcher'],
+          ),
+        ),
+        (
+          key: 'Greenhouse',
+          name: "(CR) Kisaa 的温馨乡村风温室 ((CR) Kisaa's Cozy Rustic Greenhouse)",
+          folderName: '(CR) Kisaa Cozy Rustic Greenhouse',
+          nexusId: 30715,
+          enabled: true,
+          uniqueId: 'crystalinerose.Greenhouse',
+          probe: LocalModI18nProbe(
+            hasContentJson: true,
+            contentHasChinese: true,
+            dependencyUniqueIds: ['Pathoschild.ContentPatcher'],
+          ),
+        ),
+      ]);
+      expect(
+        audit['Kitchen']?.status,
+        isNot(LocalChineseStatus.installedTranslationPack),
+      );
+      expect(audit['Kitchen']?.matchedTranslationPackName, isNull);
+    });
+
+    test('manifest.json 中小写 isRequired:false、字符串 "false" 及 SMAPI 内置插件不误报缺前置', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_reqci_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'TestMod'));
+        await modDir.create(recursive: true);
+        await File(p.join(modDir.path, 'manifest.json')).writeAsString('''
+{
+  "Name": "Test Mod",
+  "UniqueID": "Dev.TestMod",
+  "Version": "1.0.0",
+  "Dependencies": [
+    { "uniqueId": "spacechase0.GenericModConfigMenu", "isRequired": false },
+    { "UniqueID": "Pathoschild.Automate", "ISREQUIRED": "false" },
+    { "UniqueID": "SMAPI.ConsoleCommands" }
+  ]
+}
+''');
+        final probe = await ModLocalizationService.probeLocalDirectory(modDir);
+        expect(
+          probe.requiredDependencyUniqueIds,
+          isNot(contains('spacechase0.GenericModConfigMenu')),
+        );
+        expect(
+          probe.requiredDependencyUniqueIds,
+          isNot(contains('Pathoschild.Automate')),
+        );
+
+        final audit = LocalModHealthService.auditMissingDependencies([
+          LocalModHealthInput(
+            folderName: 'TestMod',
+            name: 'Test Mod',
+            version: '1.0.0',
+            uniqueId: 'Dev.TestMod',
+            effectiveNexusId: 0,
+            enabled: true,
+            allUniqueIds: probe.allUniqueIds,
+            requiredDependencyUniqueIds: probe.requiredDependencyUniqueIds,
+          ),
+        ]);
+        expect(audit, isEmpty);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+  });
 }

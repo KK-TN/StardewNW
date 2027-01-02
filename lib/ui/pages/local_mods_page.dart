@@ -1766,23 +1766,73 @@ class _LocalModsPageState extends State<LocalModsPage> {
     final missingDepCount = _missingDepEntries.length;
     final profileCount = widget.settingsService.modProfiles.length;
     final configurableCount = _mods.where((m) => m.probe.isConfigurable).length;
+    final hasToolboxAlert = updateCount > 0 || missingDepCount > 0;
     final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('本地模组'),
-        actions: [
-          if (canShowList && _mods.isNotEmpty)
-            TextButton.icon(
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
+        titleSpacing: 16,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('本地模组'),
+            if (canShowList)
+              Text(
+                isAndroidShizukuReady
+                    ? '⚡ Shizuku 已连接 · ${_mods.length} 个模组'
+                    : '${p.basename(modsDir)} · ${_mods.length} 个模组',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ),
-              onPressed: _openInGameLocalizationTools,
-              icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
-              label: const Text(
-                '游戏内汉化',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+          ],
+        ),
+        actions: [
+          if (canShowList)
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Badge(
+                isLabelVisible: hasToolboxAlert,
+                smallSize: 7,
+                backgroundColor: missingDepCount > 0
+                    ? const Color(0xFFDC2626)
+                    : const Color(0xFF1B8A5A),
+                offset: const Offset(-4, 4),
+                child: FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                  ),
+                  onPressed: () => _openToolboxSheet(
+                    configurableCount: configurableCount,
+                    updateCount: updateCount,
+                    missingDepCount: missingDepCount,
+                    profileCount: profileCount,
+                  ),
+                  icon: _checkingUpdates
+                      ? const SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      : const Icon(Icons.grid_view_rounded, size: 15.5),
+                  label: Text(
+                    _checkingUpdates ? '查更新中' : '工具箱',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
               ),
             ),
           IconButton(
@@ -1790,21 +1840,40 @@ class _LocalModsPageState extends State<LocalModsPage> {
             onPressed: _refreshAll,
             icon: const Icon(Icons.refresh_rounded, size: 20),
           ),
-          if (!Platform.isAndroid)
-            IconButton(
-              tooltip: '切换游戏 Mods 目录',
-              onPressed: _pickModsDir,
-              icon: const Icon(Icons.folder_open_rounded, size: 20),
-            ),
-          if (canShowList && _mods.isNotEmpty)
-            IconButton(
-              tooltip: '一键清空全部模组',
-              onPressed: _clearAllMods,
-              icon: Icon(
-                Icons.delete_sweep_rounded,
-                size: 20,
-                color: theme.colorScheme.error,
-              ),
+          if (canShowList)
+            PopupMenuButton<String>(
+              tooltip: '目录与管理',
+              icon: const Icon(Icons.more_vert_rounded, size: 20),
+              onSelected: (act) {
+                if (act == 'pick_dir') {
+                  _pickModsDir();
+                } else if (act == 'show_path') {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('当前 Mods 目录：$modsDir')),
+                  );
+                } else if (act == 'clear_all') {
+                  _clearAllMods();
+                }
+              },
+              itemBuilder: (_) => [
+                if (!Platform.isAndroid)
+                  const PopupMenuItem(
+                    value: 'pick_dir',
+                    child: Text('切换游戏 Mods 目录'),
+                  ),
+                const PopupMenuItem(
+                  value: 'show_path',
+                  child: Text('查看当前 Mods 完整路径'),
+                ),
+                if (_mods.isNotEmpty)
+                  PopupMenuItem(
+                    value: 'clear_all',
+                    child: Text(
+                      '一键清空全部模组',
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+                  ),
+              ],
             ),
         ],
       ),
@@ -1814,52 +1883,23 @@ class _LocalModsPageState extends State<LocalModsPage> {
               : _buildWindowsBindGuide(context))
           : Column(
               children: [
+                // 极简三层顶部：搜索框 + 状态筛选行 + 大厅分类筛选行
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.primaryContainer
-                              .withValues(alpha: 0.45),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              isAndroidShizukuReady
-                                  ? Icons.bolt_rounded
-                                  : Icons.folder_rounded,
-                              size: 15,
-                              color: theme.colorScheme.primary,
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                isAndroidShizukuReady
-                                    ? 'Shizuku 已连接 · $modsDir'
-                                    : modsDir,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 11.5),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 8),
                       TextField(
                         controller: _searchCtrl,
                         onChanged: (_) => setState(() {}),
                         style: const TextStyle(fontSize: 13),
                         decoration: InputDecoration(
-                          hintText: '支持搜中文译名、英文原名、作者或文件夹...',
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          hintText: '搜索中文名、英文原名、作者或文件夹...',
                           prefixIcon: const Icon(Icons.search_rounded, size: 18),
                           prefixIconConstraints: const BoxConstraints(
                             minWidth: 34,
@@ -1876,91 +1916,18 @@ class _LocalModsPageState extends State<LocalModsPage> {
                               : null,
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      // 模组工具箱快捷横条（导入外部压缩包 / 查更新 / 红字急救箱 / 缺前置体检 / 模组方案 / 分享清单）
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _buildToolboxChip(
-                              icon: Icons.file_upload_outlined,
-                              label: '导入压缩包',
-                              onTap: _importExternalArchive,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.tune_rounded,
-                              label: configurableCount > 0
-                                  ? '模组配置 ($configurableCount)'
-                                  : '模组配置',
-                              accentColor: configurableCount > 0
-                                  ? theme.colorScheme.primary
-                                  : null,
-                              onTap: _mods.isEmpty
-                                  ? null
-                                  : () => _openModConfigCenter(),
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.system_update_alt_rounded,
-                              label: _checkingUpdates
-                                  ? '检查更新中...'
-                                  : (updateCount > 0
-                                      ? '可更新 ($updateCount)'
-                                      : '查 MOD 更新'),
-                              loading: _checkingUpdates,
-                              accentColor: updateCount > 0
-                                  ? const Color(0xFF1B8A5A)
-                                  : null,
-                              onTap: _checkingUpdates
-                                  ? null
-                                  : _checkAllModUpdates,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.medical_services_outlined,
-                              label: '红字急救箱',
-                              accentColor: const Color(0xFFDC2626),
-                              onTap: _openSmapiLogDoctorSheet,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.account_tree_outlined,
-                              label: missingDepCount > 0
-                                  ? '缺前置 ($missingDepCount)'
-                                  : '前置体检',
-                              accentColor: missingDepCount > 0
-                                  ? const Color(0xFFDC2626)
-                                  : null,
-                              onTap: _openMissingDepsSheet,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.layers_outlined,
-                              label: profileCount > 0
-                                  ? '模组方案 ($profileCount)'
-                                  : '模组方案',
-                              onTap: _openModProfilesSheet,
-                            ),
-                            const SizedBox(width: 6),
-                            _buildToolboxChip(
-                              icon: Icons.ios_share_rounded,
-                              label: '分享清单',
-                              onTap:
-                                  _mods.isEmpty ? null : _openShareListSheet,
-                            ),
-                          ],
-                        ),
-                      ),
                       const SizedBox(height: 6),
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
                           children: [
                             ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
                               label: Text(
                                 '全部 (${_mods.length})',
-                                style: const TextStyle(fontSize: 11.5),
+                                style: const TextStyle(fontSize: 11.2),
                               ),
                               selected: _filterState == 0,
                               onSelected: (_) =>
@@ -1968,9 +1935,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             ),
                             const SizedBox(width: 6),
                             ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
                               label: Text(
                                 '已启用 ($enabledCount)',
-                                style: const TextStyle(fontSize: 11.5),
+                                style: const TextStyle(fontSize: 11.2),
                               ),
                               selected: _filterState == 1,
                               onSelected: (_) =>
@@ -1978,9 +1948,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             ),
                             const SizedBox(width: 6),
                             ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
                               label: Text(
                                 '已禁用 ($disabledCount)',
-                                style: const TextStyle(fontSize: 11.5),
+                                style: const TextStyle(fontSize: 11.2),
                               ),
                               selected: _filterState == 2,
                               onSelected: (_) =>
@@ -1989,9 +1962,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             if (updateCount > 0) ...[
                               const SizedBox(width: 6),
                               ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
                                 avatar: Icon(
                                   Icons.system_update_alt_rounded,
-                                  size: 14,
+                                  size: 13.5,
                                   color: _filterState == 4
                                       ? theme.colorScheme.onSecondaryContainer
                                       : const Color(0xFF1B8A5A),
@@ -1999,7 +1975,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
                                 label: Text(
                                   '可更新 ($updateCount)',
                                   style: TextStyle(
-                                    fontSize: 11.5,
+                                    fontSize: 11.2,
                                     fontWeight: FontWeight.w700,
                                     color: _filterState == 4
                                         ? null
@@ -2014,9 +1990,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             if (missingDepCount > 0) ...[
                               const SizedBox(width: 6),
                               ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
                                 avatar: Icon(
                                   Icons.account_tree_outlined,
-                                  size: 14,
+                                  size: 13.5,
                                   color: _filterState == 5
                                       ? theme.colorScheme.onSecondaryContainer
                                       : const Color(0xFFDC2626),
@@ -2024,7 +2003,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
                                 label: Text(
                                   '缺前置 ($missingDepCount)',
                                   style: TextStyle(
-                                    fontSize: 11.5,
+                                    fontSize: 11.2,
                                     fontWeight: FontWeight.w700,
                                     color: _filterState == 5
                                         ? null
@@ -2038,9 +2017,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
                             ],
                             const SizedBox(width: 6),
                             ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
                               avatar: Icon(
                                 Icons.translate_rounded,
-                                size: 14,
+                                size: 13.5,
                                 color: _filterState == 3
                                     ? theme.colorScheme.onSecondaryContainer
                                     : (missingZhCount > 0
@@ -2050,7 +2032,7 @@ class _LocalModsPageState extends State<LocalModsPage> {
                               label: Text(
                                 '缺汉化 ($missingZhCount)',
                                 style: TextStyle(
-                                  fontSize: 11.5,
+                                  fontSize: 11.2,
                                   fontWeight: missingZhCount > 0
                                       ? FontWeight.w700
                                       : FontWeight.w500,
@@ -2068,8 +2050,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 6),
-                      // 第二行：与 MOD 广场完全一致的分类筛选芯片（支持与上方状态芯片实时联动）
+                      const SizedBox(height: 5),
+                      // 大厅同款分类筛选行（与上方状态筛选实时联动）
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
@@ -2126,92 +2108,6 @@ class _LocalModsPageState extends State<LocalModsPage> {
                           ],
                         ),
                       ),
-                      if (missingDepCount > 0) ...[
-                        const SizedBox(height: 6),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: _openMissingDepsSheet,
-                          child: Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFDC2626)
-                                  .withValues(alpha: 0.09),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: const Color(0xFFDC2626)
-                                    .withValues(alpha: 0.30),
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  Icons.account_tree_outlined,
-                                  size: 14,
-                                  color: Color(0xFFB91C1C),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    '前置体检发现 $missingDepCount 个已启用模组缺少必需前置（或前置被禁用），点击一键排查修复 →',
-                                    style: const TextStyle(
-                                      fontSize: 11.2,
-                                      fontWeight: FontWeight.w600,
-                                      color: Color(0xFFB91C1C),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (missingZhCount > 0 && _filterState != 3) ...[
-                        const SizedBox(height: 6),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => setState(() => _filterState = 3),
-                          child: Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFD97706)
-                                  .withValues(alpha: 0.10),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: const Color(0xFFD97706)
-                                    .withValues(alpha: 0.30),
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  Icons.translate_rounded,
-                                  size: 14,
-                                  color: Color(0xFFB45309),
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    '体检发现 $missingZhCount 个已启用模组暂未检测到中文汉化，点击集中筛选并一键找汉化 →',
-                                    style: const TextStyle(
-                                      fontSize: 11.2,
-                                      fontWeight: FontWeight.w600,
-                                      color: Color(0xFFB45309),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -2426,60 +2322,220 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
-  Widget _buildToolboxChip({
-    required IconData icon,
-    required String label,
-    required VoidCallback? onTap,
-    Color? accentColor,
-    bool loading = false,
-  }) {
-    final theme = Theme.of(context);
-    final fg = accentColor ?? theme.colorScheme.onSurface;
-    final bg = accentColor != null
-        ? accentColor.withValues(alpha: 0.10)
-        : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.65);
-    final border = accentColor != null
-        ? accentColor.withValues(alpha: 0.32)
-        : theme.colorScheme.outlineVariant.withValues(alpha: 0.7);
+  /// 收纳式「模组工具箱」底部面板：将 8 项进阶功能以清爽卡片网格集中呈现，彻底告别顶部堆叠
+  Future<void> _openToolboxSheet({
+    required int configurableCount,
+    required int updateCount,
+    required int missingDepCount,
+    required int profileCount,
+  }) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        final isWide = MediaQuery.of(ctx).size.width >= 640;
 
-    return Material(
-      color: bg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(9),
-        side: BorderSide(color: border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (loading)
-                SizedBox(
-                  width: 13,
-                  height: 13,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: fg,
-                  ),
-                )
-              else
-                Icon(icon, size: 14, color: fg),
-              const SizedBox(width: 4.5),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  color: fg,
+        Widget buildGridItem({
+          required IconData icon,
+          required String title,
+          required String subtitle,
+          required Color color,
+          required VoidCallback? onTap,
+          String? badge,
+        }) {
+          final disabled = onTap == null;
+          return Material(
+            color: theme.colorScheme.surfaceContainerHighest
+                .withValues(alpha: disabled ? 0.25 : 0.55),
+            borderRadius: BorderRadius.circular(12),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: disabled
+                  ? null
+                  : () {
+                      Navigator.pop(ctx);
+                      onTap();
+                    },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: color.withValues(alpha: disabled ? 0.08 : 0.14),
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Icon(
+                        icon,
+                        size: 18,
+                        color: disabled ? theme.colorScheme.outline : color,
+                      ),
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.8,
+                                    fontWeight: FontWeight.w700,
+                                    color: disabled
+                                        ? theme.colorScheme.outline
+                                        : theme.colorScheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                              if (badge != null && badge.isNotEmpty) ...[
+                                const SizedBox(width: 4),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: color.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    badge,
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                      color: color,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 1.5),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.8,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
+          );
+        }
+
+        final items = [
+          buildGridItem(
+            icon: Icons.tune_rounded,
+            title: '模组配置中心',
+            subtitle: configurableCount > 0 ? '游戏外可视化调参数' : '暂无可调配置模组',
+            color: theme.colorScheme.primary,
+            badge: configurableCount > 0 ? '$configurableCount' : null,
+            onTap: _mods.isEmpty ? null : () => _openModConfigCenter(),
           ),
-        ),
-      ),
+          buildGridItem(
+            icon: Icons.system_update_alt_rounded,
+            title: '查 MOD 更新',
+            subtitle: updateCount > 0 ? '发现可升级新版本' : '批量核对 N 网新版',
+            color: const Color(0xFF1B8A5A),
+            badge: updateCount > 0 ? '$updateCount' : null,
+            onTap: _checkingUpdates || _mods.isEmpty
+                ? null
+                : _checkAllModUpdates,
+          ),
+          buildGridItem(
+            icon: Icons.medical_services_outlined,
+            title: '红字急救箱',
+            subtitle: '诊断 SMAPI 崩溃日志',
+            color: const Color(0xFFDC2626),
+            onTap: _openSmapiLogDoctorSheet,
+          ),
+          buildGridItem(
+            icon: Icons.account_tree_outlined,
+            title: '缺失前置体检',
+            subtitle: missingDepCount > 0 ? '排查漏装或被禁用前置' : '当前前置均已齐全',
+            color: missingDepCount > 0
+                ? const Color(0xFFDC2626)
+                : const Color(0xFF1B8A5A),
+            badge: missingDepCount > 0 ? '$missingDepCount' : null,
+            onTap: _mods.isEmpty ? null : _openMissingDepsSheet,
+          ),
+          buildGridItem(
+            icon: Icons.file_upload_outlined,
+            title: '导入压缩包',
+            subtitle: '安装外部 ZIP/RAR/7Z',
+            color: const Color(0xFF2563EB),
+            onTap: _importExternalArchive,
+          ),
+          buildGridItem(
+            icon: Icons.auto_fix_high_rounded,
+            title: '游戏内汉化',
+            subtitle: '列表名汉化与自动机翻',
+            color: const Color(0xFFD97706),
+            onTap: _mods.isEmpty ? null : _openInGameLocalizationTools,
+          ),
+          buildGridItem(
+            icon: Icons.layers_outlined,
+            title: '模组方案预设',
+            subtitle: '单人/联机档一键切换',
+            color: const Color(0xFF7C3AED),
+            badge: profileCount > 0 ? '$profileCount' : null,
+            onTap: _mods.isEmpty ? null : _openModProfilesSheet,
+          ),
+          buildGridItem(
+            icon: Icons.ios_share_rounded,
+            title: '导出分享清单',
+            subtitle: '社区发帖 / Markdown',
+            color: const Color(0xFF0D9488),
+            onTap: _mods.isEmpty ? null : _openShareListSheet,
+          ),
+        ];
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '本地模组工具箱',
+                  style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 12),
+                GridView.count(
+                  crossAxisCount: isWide ? 3 : 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: isWide ? 3.0 : 2.55,
+                  children: items,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -2488,8 +2544,23 @@ class _LocalModsPageState extends State<LocalModsPage> {
     final autoZh = widget.settingsService.settings.autoTranslate;
     final zhName = autoZh ? _zhNames[mod.folderName] : null;
     final zhDesc = autoZh ? _zhDescs[mod.folderName] : null;
-    final displayTitle =
-        (zhName != null && zhName.isNotEmpty) ? zhName : mod.name;
+    final cleanEngName =
+        LocalModCatalogService.extractOriginalEnglishName(mod.name);
+    // 列表已汉化后 mod.name 形如 "中文 (English)"，主标题去掉重复英文括号、副标题只显示纯净英文原名
+    final strippedPrimaryFromManifest = mod.probe.hasManifestBackup &&
+            cleanEngName != mod.name &&
+            mod.name.endsWith('($cleanEngName)')
+        ? mod.name
+            .substring(0, mod.name.length - cleanEngName.length - 2)
+            .trim()
+        : mod.name;
+    final displayTitle = (zhName != null && zhName.isNotEmpty)
+        ? zhName
+        : strippedPrimaryFromManifest;
+    final secondarySubtitle = cleanEngName.isNotEmpty &&
+            cleanEngName.toLowerCase() != displayTitle.toLowerCase()
+        ? cleanEngName
+        : '';
     final displayDesc =
         (zhDesc != null && zhDesc.isNotEmpty) ? zhDesc : mod.description;
     final isJumping = _resolvingJump.contains(mod.folderName);
@@ -2554,9 +2625,9 @@ class _LocalModsPageState extends State<LocalModsPage> {
                                 : theme.colorScheme.outline,
                           ),
                         ),
-                        if (zhName != null && zhName != mod.name)
+                        if (secondarySubtitle.isNotEmpty)
                           Text(
-                            mod.name,
+                            secondarySubtitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(

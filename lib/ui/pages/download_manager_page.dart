@@ -234,15 +234,15 @@ class DownloadManagerPage extends StatelessWidget {
       children: [
         if (exportableRecords.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
               decoration: BoxDecoration(
                 color: Theme.of(context)
                     .colorScheme
                     .primaryContainer
                     .withValues(alpha: 0.35),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: Theme.of(context)
                       .colorScheme
@@ -254,47 +254,37 @@ class DownloadManagerPage extends StatelessWidget {
                 children: [
                   Icon(
                     Icons.folder_zip_outlined,
-                    size: 18,
+                    size: 16,
                     color: Theme.of(context).colorScheme.primary,
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 7),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '本机可导出 ${exportableRecords.length} 个 MOD 压缩包',
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        Text(
-                          Platform.isAndroid
-                              ? '将自动补全后缀并导出至 内部存储/Download/StardewNW'
-                              : '可自选文件夹批量保存，自动补全可读名称与压缩包后缀',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
+                    child: Text(
+                      Platform.isAndroid
+                          ? '本机可导出 ${exportableRecords.length} 个（存至 Download/StardewNW）'
+                          : '本机可导出 ${exportableRecords.length} 个压缩包（自动补全后缀）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(
                       visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
-                        vertical: 6,
+                        vertical: 4,
                       ),
                     ),
                     onPressed: () =>
                         _exportAllCompletedMods(context, exportableRecords),
-                    icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                    label: const Text('全部导出', style: TextStyle(fontSize: 12)),
+                    icon: const Icon(Icons.drive_file_move_outlined, size: 15),
+                    label: const Text('全部导出', style: TextStyle(fontSize: 11.5)),
                   ),
                 ],
               ),
@@ -302,16 +292,17 @@ class DownloadManagerPage extends StatelessWidget {
           ),
         Expanded(
           child: ListView.separated(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
             itemCount: completed.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
             itemBuilder: (context, idx) {
               final rec = completed[idx];
               final hasLocalZip =
                   rec.localPath.isNotEmpty && File(rec.localPath).existsSync();
               return Card(
+                margin: EdgeInsets.zero,
                 child: Padding(
-                  padding: const EdgeInsets.all(14),
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -418,67 +409,167 @@ class DownloadManagerPage extends StatelessWidget {
                           ],
                         ],
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 3),
                       Text(
                         '${rec.fileName}  •  ${DateFormat('yyyy-MM-dd HH:mm').format(rec.downloadedAt)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          if (!hasLocalZip)
-                            FilledButton.tonalIcon(
-                              onPressed:
-                                  onOpenModDetail != null && rec.modId > 0
-                                      ? () => onOpenModDetail!(rec.modId)
-                                      : null,
-                              icon: const Icon(
-                                Icons.cloud_download_outlined,
-                                size: 16,
-                              ),
-                              label: const Text('前往原 MOD 重新下载'),
-                            )
-                          else
-                            FilledButton.icon(
-                              onPressed: () =>
-                                  ModArchiveInstallHelper.installArchive(
-                                context: context,
-                                record: rec,
-                                settingsService: settingsService,
-                                installerService: installerService,
-                                onOpenModDetail: onOpenModDetail,
-                              ),
-                              icon: Icon(
-                                Platform.isAndroid
-                                    ? Icons.bolt_rounded
-                                    : Icons.unarchive_outlined,
-                                size: 16,
-                              ),
-                              label: Text(
-                                Platform.isAndroid
-                                    ? (rec.installed
-                                        ? '重新装入 SMAPI'
-                                        : '一键装入 SMAPI')
-                                    : (rec.installed ? '重新解压安装' : '一键解压安装'),
+                      const SizedBox(height: 8),
+                      // 三个操作按钮紧凑集成在同一行，彻底告别换行拉长卡片高度
+                      if (!hasLocalZip)
+                        Row(
+                          children: [
+                            Expanded(
+                              flex: 6,
+                              child: FilledButton.tonalIcon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                onPressed:
+                                    onOpenModDetail != null && rec.modId > 0
+                                        ? () => onOpenModDetail!(rec.modId)
+                                        : null,
+                                icon: const Icon(
+                                  Icons.cloud_download_outlined,
+                                  size: 15,
+                                ),
+                                label: const Text(
+                                  '去原 MOD 下载',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12),
+                                ),
                               ),
                             ),
-                          if (hasLocalZip)
-                            OutlinedButton.icon(
-                              onPressed: () =>
-                                  _exportSingleCompletedMod(context, rec),
-                              icon: const Icon(Icons.save_alt_rounded, size: 16),
-                              label: const Text('导出到本地'),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              flex: 4,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    downloadManager.deleteCompletedRecord(rec),
+                                icon: const Icon(Icons.delete_outline, size: 15),
+                                label: const Text(
+                                  '移除记录',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
                             ),
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                downloadManager.deleteCompletedRecord(rec),
-                            icon: const Icon(Icons.delete_outline, size: 16),
-                            label: Text(hasLocalZip ? '删除压缩包' : '移除记录'),
-                          ),
-                        ],
-                      ),
+                          ],
+                        )
+                      else
+                        Row(
+                          children: [
+                            Expanded(
+                              flex: 5,
+                              child: FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    ModArchiveInstallHelper.installArchive(
+                                  context: context,
+                                  record: rec,
+                                  settingsService: settingsService,
+                                  installerService: installerService,
+                                  onOpenModDetail: onOpenModDetail,
+                                ),
+                                icon: Icon(
+                                  Platform.isAndroid
+                                      ? Icons.bolt_rounded
+                                      : Icons.unarchive_outlined,
+                                  size: 14.5,
+                                ),
+                                label: Text(
+                                  Platform.isAndroid
+                                      ? (rec.installed ? '重装 SMAPI' : '装入 SMAPI')
+                                      : (rec.installed ? '重新安装' : '解压安装'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11.8),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              flex: 3,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    _exportSingleCompletedMod(context, rec),
+                                icon: const Icon(
+                                  Icons.save_alt_rounded,
+                                  size: 14.5,
+                                ),
+                                label: const Text(
+                                  '导出',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.8),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              flex: 3,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    downloadManager.deleteCompletedRecord(rec),
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  size: 14.5,
+                                ),
+                                label: const Text(
+                                  '删除',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.8),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                     ],
                   ),
                 ),
