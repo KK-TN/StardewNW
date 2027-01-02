@@ -35,6 +35,7 @@ class SettingsService extends ChangeNotifier {
   static const _kFontScale = 'custom_font_scale_v1';
   static const _kUserProfile = 'nexus_user_profile_v1';
   static const _kWebDavConfig = 'webdav_sync_config_v1';
+  static const _kModCategoryCache = 'local_mod_category_cache_v1';
 
   // 旧版全局键（升级 v1.7.0 时自动迁移到当前账号分仓，绝不丢失已有数据）
   static const _kLegacyFavorites = 'favorite_mods_v1';
@@ -53,6 +54,7 @@ class SettingsService extends ChangeNotifier {
   final List<DownloadedModRecord> _downloads = [];
   final List<Map<String, dynamic>> _history = [];
   final Set<int> _endorsedModIds = {};
+  final Map<int, String> _modCategoryCache = {};
 
   /// 外部监听回调：账号数据变更时通知自动云同步服务（带防抖）
   VoidCallback? onAccountDataMutated;
@@ -94,6 +96,51 @@ class SettingsService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 获取指定 Nexus Mod ID 已缓存的官方原始分类名（优先持久化缓存，其次浏览历史/收藏清单）
+  String? getCachedModCategory(int modId) {
+    if (modId <= 0) return null;
+    final direct = _modCategoryCache[modId];
+    if (direct != null && direct.isNotEmpty) return direct;
+    final favCat = _favorites[modId]?['categoryName']?.toString().trim() ?? '';
+    if (favCat.isNotEmpty) {
+      _modCategoryCache[modId] = favCat;
+      return favCat;
+    }
+    for (final h in _history) {
+      final id = int.tryParse(h['modId']?.toString() ?? '') ?? 0;
+      if (id == modId) {
+        final cat = h['categoryName']?.toString().trim() ?? '';
+        if (cat.isNotEmpty) {
+          _modCategoryCache[modId] = cat;
+          return cat;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 批量写入并持久化 N 网官方原始分类缓存（用于本地模组页与 MOD 广场分类 100% 同步）
+  Future<void> cacheModCategories(Map<int, String> entries) async {
+    bool changed = false;
+    entries.forEach((id, cat) {
+      final clean = cat.trim();
+      if (id > 0 && clean.isNotEmpty && _modCategoryCache[id] != clean) {
+        _modCategoryCache[id] = clean;
+        changed = true;
+      }
+    });
+    if (!changed) return;
+    if (_modCategoryCache.length > 2000) {
+      final keysToRemove =
+          _modCategoryCache.keys.take(_modCategoryCache.length - 1800).toList();
+      for (final k in keysToRemove) {
+        _modCategoryCache.remove(k);
+      }
+    }
+    final serialized = _modCategoryCache.map((k, v) => MapEntry(k.toString(), v));
+    await _prefs?.setString(_kModCategoryCache, jsonEncode(serialized));
+  }
+
   /// 初始化并从本地磁盘加载全局设置与当前账号独立分仓数据
   Future<void> init({SharedPreferences? prefsOverride}) async {
     _prefs = prefsOverride ?? await SharedPreferences.getInstance();
@@ -128,6 +175,22 @@ class SettingsService extends ChangeNotifier {
         final decoded = jsonDecode(webDavRaw);
         if (decoded is Map<String, dynamic>) {
           _webDavConfig = WebDavSyncConfig.fromJson(decoded);
+        }
+      } catch (_) {}
+    }
+
+    final catCacheRaw = _prefs?.getString(_kModCategoryCache);
+    if (catCacheRaw != null && catCacheRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(catCacheRaw);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            final id = int.tryParse(k.toString()) ?? 0;
+            final cat = v?.toString().trim() ?? '';
+            if (id > 0 && cat.isNotEmpty) {
+              _modCategoryCache[id] = cat;
+            }
+          });
         }
       } catch (_) {}
     }
@@ -271,6 +334,9 @@ class SettingsService extends ChangeNotifier {
     });
     if (_history.length > 100) {
       _history.removeRange(100, _history.length);
+    }
+    if (mod.modId > 0 && mod.categoryName.trim().isNotEmpty) {
+      _modCategoryCache[mod.modId] = mod.categoryName.trim();
     }
     await _prefs?.setString(_histKey(_activeBucketKey), jsonEncode(_history));
     notifyListeners();

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/download_manager_service.dart';
+import '../../services/local_mod_catalog_service.dart';
 import '../../services/local_mod_patcher_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/mod_localization_service.dart';
@@ -74,11 +75,14 @@ class _LocalModsPageState extends State<LocalModsPage> {
   final Map<String, String> _zhNames = {};
   final Map<String, String> _zhDescs = {};
   Map<String, LocalModAuditResult> _auditResults = {};
+  Map<String, String> _modCategoryGroups = {};
+  Map<String, int> _resolvedNexusIds = {};
   final Set<String> _resolvingJump = {};
   bool _scanning = false;
   bool _pendingRefresh = false;
   String? _scanError;
   int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化
+  String _selectedCategoryGroupId = 'all';
   ShizukuStatus _shizukuStatus = ShizukuStatus.unsupported;
 
   @override
@@ -270,18 +274,104 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
+  LocalModMeta _toModMeta(LocalInstalledMod m) => LocalModMeta(
+        folderName: m.folderName,
+        name: m.name,
+        author: m.author,
+        description: m.description,
+        uniqueId: m.uniqueId,
+        nexusId: m.nexusId,
+        hasDll: m.probe.hasDll,
+        dependencyUniqueIds: m.probe.dependencyUniqueIds,
+      );
+
+  /// 零网络同步计算全部本地模组的关联 Nexus ID 与大厅同款大类归属
+  ({Map<String, int> resolvedIds, Map<String, String> categoryGroups})
+      _computeLocalCatalog(List<LocalInstalledMod> list) {
+    final metas = list.map(_toModMeta).toList();
+    final downloads = widget.settingsService.downloads;
+    final history = widget.settingsService.browsingHistory;
+    final favorites = widget.settingsService.favoriteItems;
+
+    final resolvedIds = <String, int>{};
+    final categoryGroups = <String, String>{};
+
+    for (int i = 0; i < list.length; i++) {
+      final mod = list[i];
+      final meta = metas[i];
+      final cachedResolved = _resolvedNexusIds[mod.folderName] ?? 0;
+      final resolvedId = mod.nexusId > 0
+          ? mod.nexusId
+          : (cachedResolved > 0
+              ? cachedResolved
+              : LocalModCatalogService.resolveLocalNexusId(
+                  target: meta,
+                  allLocalMods: metas,
+                  downloads: downloads,
+                  browsingHistory: history,
+                  favoriteItems: favorites,
+                  zhName: _zhNames[mod.folderName],
+                ));
+      if (resolvedId > 0) {
+        resolvedIds[mod.folderName] = resolvedId;
+      }
+      final rawCat = resolvedId > 0
+          ? widget.settingsService.getCachedModCategory(resolvedId)
+          : null;
+      categoryGroups[mod.folderName] =
+          LocalModCatalogService.classifyCategoryGroupId(
+        mod: meta,
+        rawNexusCategory: rawCat,
+      );
+    }
+    return (resolvedIds: resolvedIds, categoryGroups: categoryGroups);
+  }
+
+  /// 后台静默批量补全未缓存的官方 N 网分类，补回后自动无缝校正大厅分类归属
+  Future<void> _backfillRemoteModCategories(
+    List<LocalInstalledMod> list,
+    Map<String, int> resolvedIds,
+  ) async {
+    final missingIds = <int>{};
+    for (final mod in list) {
+      final id = mod.nexusId > 0
+          ? mod.nexusId
+          : (resolvedIds[mod.folderName] ?? 0);
+      if (id > 0 && widget.settingsService.getCachedModCategory(id) == null) {
+        missingIds.add(id);
+      }
+    }
+    if (missingIds.isEmpty) return;
+
+    final fetched =
+        await widget.apiService.fetchModCategoriesByIds(missingIds.toList());
+    if (fetched.isEmpty || !mounted) return;
+
+    await widget.settingsService.cacheModCategories(fetched);
+    if (!mounted || _mods.isEmpty) return;
+    final updated = _computeLocalCatalog(_mods);
+    setState(() {
+      _resolvedNexusIds = updated.resolvedIds;
+      _modCategoryGroups = updated.categoryGroups;
+    });
+  }
+
   void _applyScannedMods(List<LocalInstalledMod> found) {
     found.sort((a, b) {
       if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
     final auditMap = _computeAuditResults(found);
+    final catalog = _computeLocalCatalog(found);
     if (!mounted) return;
     setState(() {
       _mods = found;
       _auditResults = auditMap;
+      _resolvedNexusIds = catalog.resolvedIds;
+      _modCategoryGroups = catalog.categoryGroups;
       _scanning = false;
     });
+    _backfillRemoteModCategories(found, catalog.resolvedIds);
     if (widget.settingsService.settings.autoTranslate) {
       _translateInstalledMods(found);
     }
@@ -326,10 +416,13 @@ class _LocalModsPageState extends State<LocalModsPage> {
         }
       }),
     );
-    // 中文译名齐备后二次精算本地汉化体检（方便用中文名交叉识别纯中文独立汉化包）
+    // 中文译名齐备后二次精算本地汉化体检与分类归属（方便用中文名交叉识别纯中文独立汉化包与浏览历史）
     if (mounted && _mods.isNotEmpty) {
+      final catalog = _computeLocalCatalog(_mods);
       setState(() {
         _auditResults = _computeAuditResults(_mods);
+        _resolvedNexusIds = catalog.resolvedIds;
+        _modCategoryGroups = catalog.categoryGroups;
       });
     }
   }
@@ -349,31 +442,92 @@ class _LocalModsPageState extends State<LocalModsPage> {
     return 0;
   }
 
-  /// 一键跳转到对应原 MOD 的详情页（优先使用精确 Nexus ID，无 ID 时自动按英文名搜索匹配）
+  /// 一键跳转到对应原 MOD 的详情页（5 级智能回源：精确 ID → 本地兄弟模组/下载/历史/收藏零网络反查 → 还原英文原名并多级退化搜索 N 网 + 同作者打分）
   Future<void> _jumpToOriginalMod(LocalInstalledMod mod) async {
-    if (mod.nexusId > 0) {
-      _pushDetail(mod.nexusId);
+    final immediateId = mod.nexusId > 0
+        ? mod.nexusId
+        : (_resolvedNexusIds[mod.folderName] ?? 0);
+    if (immediateId > 0) {
+      _pushDetail(immediateId);
       return;
     }
     if (_resolvingJump.contains(mod.folderName)) return;
     setState(() => _resolvingJump.add(mod.folderName));
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final res = await widget.apiService.fetchMods(
-        keyword: mod.name,
-        count: 5,
+      final metas = _mods.map(_toModMeta).toList();
+      final targetMeta = _toModMeta(mod);
+
+      // 优先零网络从本机兄弟模组 / 下载记录 / 浏览历史 / 收藏清单精准反查
+      final localId = LocalModCatalogService.resolveLocalNexusId(
+        target: targetMeta,
+        allLocalMods: metas,
+        downloads: widget.settingsService.downloads,
+        browsingHistory: widget.settingsService.browsingHistory,
+        favoriteItems: widget.settingsService.favoriteItems,
+        zhName: _zhNames[mod.folderName],
       );
-      if (!mounted) return;
-      if (res.mods.isNotEmpty) {
-        // 优先精确匹配名称，否则取最热门第一条
-        final exact = res.mods.where(
-          (m) => m.name.toLowerCase() == mod.name.toLowerCase(),
+      if (localId > 0) {
+        if (mounted) {
+          setState(() => _resolvedNexusIds[mod.folderName] = localId);
+        }
+        _pushDetail(localId);
+        return;
+      }
+
+      // 还原被「列表已汉化」包裹的英文原名，并去除 [CP] 前缀和 - Portrait 等子包后缀逐级检索 N 网
+      final searchCandidates = LocalModCatalogService.buildSearchCandidates(
+        rawName: mod.name,
+        folderName: mod.folderName,
+      );
+      final collected = <int, NexusMod>{};
+      NexusMod? matched;
+
+      for (final kw in searchCandidates) {
+        final res = await widget.apiService.fetchMods(
+          keyword: kw,
+          count: 8,
         );
-        final target = exact.isNotEmpty ? exact.first : res.mods.first;
-        _pushDetail(target.modId);
+        if (!mounted) return;
+        for (final item in res.mods) {
+          if (item.modId > 0) collected[item.modId] = item;
+        }
+        matched = LocalModCatalogService.pickBestRemoteMatch(
+          target: targetMeta,
+          candidates: res.mods,
+        );
+        if (matched != null) break;
+      }
+
+      matched ??= LocalModCatalogService.pickBestRemoteMatch(
+        target: targetMeta,
+        candidates: collected.values.toList(),
+      );
+
+      if (!mounted) return;
+      if (matched != null) {
+        final hit = matched;
+        if (hit.categoryName.trim().isNotEmpty) {
+          await widget.settingsService.cacheModCategories({
+            hit.modId: hit.categoryName,
+          });
+        }
+        if (mounted) {
+          setState(() {
+            _resolvedNexusIds[mod.folderName] = hit.modId;
+            _modCategoryGroups[mod.folderName] =
+                LocalModCatalogService.classifyCategoryGroupId(
+              mod: targetMeta,
+              rawNexusCategory: hit.categoryName,
+            );
+          });
+        }
+        _pushDetail(hit.modId, initialMod: hit);
       } else {
+        final cleanName =
+            LocalModCatalogService.extractOriginalEnglishName(mod.name);
         messenger.showSnackBar(
-          SnackBar(content: Text('未在 N 网找到与「${mod.name}」匹配的 MOD')),
+          SnackBar(content: Text('未在 N 网找到与「$cleanName」匹配的 MOD')),
         );
       }
     } catch (e) {
@@ -407,15 +561,20 @@ class _LocalModsPageState extends State<LocalModsPage> {
   /// 为缺少中文汉化的本地模组一键检索 N 网配套中文汉化包（弹窗直接选包下载安装）
   Future<void> _openFindTranslationSheet(LocalInstalledMod mod) async {
     final displayTitle = _zhNames[mod.folderName] ?? mod.name;
+    final cleanEngName =
+        LocalModCatalogService.extractOriginalEnglishName(mod.name);
+    final effectiveModId = mod.nexusId > 0
+        ? mod.nexusId
+        : (_resolvedNexusIds[mod.folderName] ?? 0);
     final audit = _auditResults[mod.folderName];
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) => _FindTranslationBottomSheet(
-        modName: mod.name,
+        modName: cleanEngName.isNotEmpty ? cleanEngName : mod.name,
         displayTitle: displayTitle,
-        sourceModId: mod.nexusId > 0 ? mod.nexusId : null,
+        sourceModId: effectiveModId > 0 ? effectiveModId : null,
         auditHint: audit?.detailHint ?? '未检测到中文语言文件',
         apiService: widget.apiService,
         translationService: widget.translationService,
@@ -1221,6 +1380,34 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
+  IconData _categoryGroupIcon(String iconName) {
+    switch (iconName) {
+      case 'explore':
+        return Icons.explore_outlined;
+      case 'palette':
+        return Icons.palette_outlined;
+      case 'face':
+        return Icons.face_retouching_natural_outlined;
+      case 'build':
+        return Icons.build_outlined;
+      case 'agriculture':
+        return Icons.agriculture_outlined;
+      case 'extension':
+        return Icons.extension_outlined;
+      case 'category':
+        return Icons.category_outlined;
+      default:
+        return Icons.apps_rounded;
+    }
+  }
+
+  String _categoryGroupLabel(String groupId) {
+    for (final g in ModCategoryGroup.allGroups) {
+      if (g.id == groupId) return g.label;
+    }
+    return '其他综合';
+  }
+
   @override
   Widget build(BuildContext context) {
     final isAndroidShizukuReady =
@@ -1236,7 +1423,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
         : modsDir.isNotEmpty;
 
     final query = _searchCtrl.text.trim().toLowerCase();
-    final visible = _mods.where((m) {
+    // 第一层：按启用状态与搜索词筛选，并据此实时统计下方大厅同款各分类数量
+    final statusFiltered = _mods.where((m) {
       if (_filterState == 1 && !m.enabled) return false;
       if (_filterState == 2 && m.enabled) return false;
       if (_filterState == 3) {
@@ -1246,13 +1434,33 @@ class _LocalModsPageState extends State<LocalModsPage> {
       if (query.isNotEmpty) {
         final zhName = _zhNames[m.folderName] ?? '';
         final zhDesc = _zhDescs[m.folderName] ?? '';
+        final catLabel = _categoryGroupLabel(
+          _modCategoryGroups[m.folderName] ?? 'misc',
+        );
         final hay =
-            '${m.name} $zhName ${m.author} ${m.folderName} ${m.description} $zhDesc ${m.nexusId}'
+            '${m.name} $zhName ${m.author} ${m.folderName} ${m.description} $zhDesc ${m.nexusId} $catLabel'
                 .toLowerCase();
         if (!hay.contains(query)) return false;
       }
       return true;
     }).toList();
+
+    final categoryCounts = <String, int>{};
+    for (final m in statusFiltered) {
+      final gid = _modCategoryGroups[m.folderName] ?? 'misc';
+      categoryCounts[gid] = (categoryCounts[gid] ?? 0) + 1;
+    }
+
+    // 第二层：叠加 MOD 广场同款分类筛选
+    final visible = _selectedCategoryGroupId == 'all'
+        ? statusFiltered
+        : statusFiltered
+            .where(
+              (m) =>
+                  (_modCategoryGroups[m.folderName] ?? 'misc') ==
+                  _selectedCategoryGroupId,
+            )
+            .toList();
 
     final enabledCount = _mods.where((m) => m.enabled).length;
     final disabledCount = _mods.length - enabledCount;
@@ -1437,6 +1645,64 @@ class _LocalModsPageState extends State<LocalModsPage> {
                               onSelected: (_) =>
                                   setState(() => _filterState = 3),
                             ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      // 第二行：与 MOD 广场完全一致的分类筛选芯片（支持与上方状态芯片实时联动）
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (int i = 0;
+                                i < ModCategoryGroup.allGroups.length;
+                                i++) ...[
+                              if (i > 0) const SizedBox(width: 6),
+                              Builder(
+                                builder: (_) {
+                                  final g = ModCategoryGroup.allGroups[i];
+                                  final isAll = g.id == 'all';
+                                  final count = isAll
+                                      ? statusFiltered.length
+                                      : (categoryCounts[g.id] ?? 0);
+                                  final selected =
+                                      _selectedCategoryGroupId == g.id;
+                                  final labelText = isAll
+                                      ? '全部分类 ($count)'
+                                      : '${g.label} ($count)';
+                                  return ChoiceChip(
+                                    visualDensity: VisualDensity.compact,
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    avatar: Icon(
+                                      _categoryGroupIcon(g.iconName),
+                                      size: 13.5,
+                                      color: selected
+                                          ? theme
+                                              .colorScheme.onSecondaryContainer
+                                          : (count > 0
+                                              ? theme.colorScheme.primary
+                                              : theme.colorScheme.outline),
+                                    ),
+                                    label: Text(
+                                      labelText,
+                                      style: TextStyle(
+                                        fontSize: 11.2,
+                                        color: selected
+                                            ? null
+                                            : (count == 0
+                                                ? theme.colorScheme.outline
+                                                : null),
+                                      ),
+                                    ),
+                                    selected: selected,
+                                    onSelected: (_) => setState(
+                                      () => _selectedCategoryGroupId = g.id,
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -1832,6 +2098,27 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         ),
                       ),
                     ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.8),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      _categoryGroupLabel(
+                        _modCategoryGroups[mod.folderName] ?? 'misc',
+                      ),
+                      style: TextStyle(
+                        fontSize: 10.2,
+                        fontWeight: FontWeight.w600,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
                   if (audit != null)
                     Container(
                       padding: const EdgeInsets.symmetric(

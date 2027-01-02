@@ -8,6 +8,7 @@ import '../../services/asset_patch_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/installed_mod_matcher.dart';
 import '../../services/mod_conflict_service.dart';
+import '../../services/mod_export_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/settings_service.dart';
 
@@ -988,15 +989,90 @@ class DownloadManagerPage extends StatelessWidget {
       );
     }
 
-    return ListView.separated(
-      padding: const EdgeInsets.all(16),
-      itemCount: completed.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, idx) {
-        final rec = completed[idx];
-        final hasLocalZip =
-            rec.localPath.isNotEmpty && File(rec.localPath).existsSync();
-        return Card(
+    final exportableRecords = completed
+        .where((r) => r.localPath.isNotEmpty && File(r.localPath).existsSync())
+        .toList();
+
+    return Column(
+      children: [
+        if (exportableRecords.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Theme.of(context)
+                    .colorScheme
+                    .primaryContainer
+                    .withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .primary
+                      .withValues(alpha: 0.18),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.folder_zip_outlined,
+                    size: 18,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '本机可导出 ${exportableRecords.length} 个 MOD 压缩包',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          Platform.isAndroid
+                              ? '将自动补全后缀并导出至 内部存储/Download/StardewNW'
+                              : '可自选文件夹批量保存，自动补全可读名称与压缩包后缀',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                    ),
+                    onPressed: () =>
+                        _exportAllCompletedMods(context, exportableRecords),
+                    icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+                    label: const Text('全部导出', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: completed.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: (context, idx) {
+              final rec = completed[idx];
+              final hasLocalZip =
+                  rec.localPath.isNotEmpty && File(rec.localPath).existsSync();
+              return Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(
@@ -1305,6 +1381,12 @@ class DownloadManagerPage extends StatelessWidget {
                         icon: const Icon(Icons.unarchive_outlined, size: 16),
                         label: Text(rec.installed ? '重新解压安装' : '一键解压安装'),
                       ),
+                    if (hasLocalZip)
+                      OutlinedButton.icon(
+                        onPressed: () => _exportSingleCompletedMod(context, rec),
+                        icon: const Icon(Icons.save_alt_rounded, size: 16),
+                        label: const Text('导出到本地'),
+                      ),
                     OutlinedButton.icon(
                       onPressed: () =>
                           downloadManager.deleteCompletedRecord(rec),
@@ -1318,6 +1400,134 @@ class DownloadManagerPage extends StatelessWidget {
           ),
         );
       },
+          ),
+        ),
+      ],
     );
+  }
+
+  /// 导出单个已完成 MOD 压缩包到本地（Android 写入公共 Download/StardewNW，桌面端弹出另存为窗口）
+  Future<void> _exportSingleCompletedMod(
+    BuildContext context,
+    DownloadedModRecord rec,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final res = await ModExportService.exportSingleMod(rec);
+    if (!context.mounted || res.cancelled) return;
+    if (res.exported) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('已导出至：${res.savedLocation}'),
+          duration: const Duration(seconds: 4),
+          action: (!Platform.isAndroid && res.targetDirectory.isNotEmpty)
+              ? SnackBarAction(
+                  label: '打开文件夹',
+                  onPressed: () => ModExportService.openDirectoryInSystemExplorer(
+                    res.targetDirectory,
+                  ),
+                )
+              : null,
+        ),
+      );
+    } else {
+      messenger.showSnackBar(
+        SnackBar(content: Text('导出失败：${res.errorMessage ?? "未知错误"}')),
+      );
+    }
+  }
+
+  /// 一键将当前所有本机存在的已下载 MOD 压缩包批量导出到本地
+  Future<void> _exportAllCompletedMods(
+    BuildContext context,
+    List<DownloadedModRecord> targets,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final progressNotifier = ValueNotifier<({int done, int total, String name})>(
+      (done: 0, total: targets.length, name: targets.first.modName),
+    );
+    bool dialogShown = false;
+
+    try {
+      // 桌面端先弹目录选择窗，避免进度弹窗遮挡系统对话框；Android 直接显示进度条
+      if (Platform.isAndroid) {
+        dialogShown = true;
+        showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => ValueListenableBuilder(
+            valueListenable: progressNotifier,
+            builder: (_, st, _) => AlertDialog(
+              title: const Text('正在批量导出到本地'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(
+                    value: st.total > 0 ? st.done / st.total : null,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '进度：${st.done} / ${st.total}',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  if (st.name.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '当前：${st.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      final res = await ModExportService.exportAllMods(
+        targets,
+        onProgress: (done, total, name) {
+          progressNotifier.value = (done: done, total: total, name: name);
+        },
+      );
+
+      if (dialogShown && context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        dialogShown = false;
+      }
+      if (!context.mounted || res.cancelled) return;
+
+      if (res.successCount > 0) {
+        final failTip = res.failedCount > 0 ? '（${res.failedCount} 个失败）' : '';
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '已成功导出 ${res.successCount} 个 MOD$failTip 至：${res.targetLocation}',
+            ),
+            duration: const Duration(seconds: 5),
+            action: (!Platform.isAndroid && res.targetDirectory.isNotEmpty)
+                ? SnackBarAction(
+                    label: '打开文件夹',
+                    onPressed: () =>
+                        ModExportService.openDirectoryInSystemExplorer(
+                      res.targetDirectory,
+                    ),
+                  )
+                : null,
+          ),
+        );
+      } else {
+        messenger.showSnackBar(
+          SnackBar(content: Text('批量导出失败：${res.firstError ?? "未导出任何文件"}')),
+        );
+      }
+    } finally {
+      if (dialogShown && context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      progressNotifier.dispose();
+    }
   }
 }

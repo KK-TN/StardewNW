@@ -2,6 +2,7 @@ package com.stardewnw.stardew_nw
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.webkit.CookieManager
 import androidx.core.content.FileProvider
@@ -543,6 +545,19 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    "exportFileToDownloads" -> {
+                        val sourcePath = call.argument<String>("sourcePath") ?: ""
+                        val displayName = call.argument<String>("displayName") ?: ""
+                        ioExecutor.execute {
+                            try {
+                                val savedDesc = exportFileToPublicDownloads(sourcePath, displayName)
+                                runOnUiThread { result.success(savedDesc) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("EXPORT_DOWNLOADS_ERR", e.message ?: e.toString(), null) }
+                            }
+                        }
+                    }
+
                     else -> result.notImplemented()
                 }
             }
@@ -835,5 +850,108 @@ class MainActivity : FlutterActivity() {
             }
         }
         return extractedCount
+    }
+
+    /**
+     * 将本机已下载的 MOD 压缩包导出至手机公共下载目录 Download/StardewNW：
+     * - Android 10+ (API 29+)：通过官方 MediaStore.Downloads 写入，零额外存储权限、系统文件管理器立即可见；
+     * - Android 9 及以下：直接写入公共 Download/StardewNW 目录并自动防重名覆盖。
+     */
+    private fun exportFileToPublicDownloads(sourcePath: String, rawDisplayName: String): String {
+        val srcFile = File(sourcePath)
+        if (!srcFile.exists() || !srcFile.isFile) {
+            throw IllegalStateException("找不到待导出的本地压缩包文件")
+        }
+        val safeName = rawDisplayName
+            .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), "_")
+            .trim()
+            .ifEmpty { srcFile.name }
+
+        val lower = safeName.lowercase()
+        val mimeType = when {
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".rar") -> "application/vnd.rar"
+            lower.endsWith(".7z") -> "application/x-7z-compressed"
+            else -> "application/octet-stream"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/StardewNW"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法在系统 Download 目录创建导出文件")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(srcFile).use { input ->
+                        input.copyTo(out, bufferSize = 32768)
+                    }
+                    out.flush()
+                } ?: throw IllegalStateException("无法打开目标文件写入流")
+
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+
+                var actualName = safeName
+                try {
+                    resolver.query(
+                        uri,
+                        arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val queried = cursor.getString(idx)
+                                if (!queried.isNullOrBlank()) actualName = queried
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                return "Download/StardewNW/$actualName"
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val pubDownloads = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            val targetDir = File(pubDownloads, "StardewNW")
+            if (!targetDir.exists()) targetDir.mkdirs()
+
+            val dotIdx = safeName.lastIndexOf('.')
+            val base = if (dotIdx > 0) safeName.substring(0, dotIdx) else safeName
+            val ext = if (dotIdx > 0) safeName.substring(dotIdx) else ""
+            var targetFile = File(targetDir, safeName)
+            var counter = 1
+            while (targetFile.exists()) {
+                targetFile = File(targetDir, "$base ($counter)$ext")
+                counter++
+            }
+            FileInputStream(srcFile).use { input ->
+                FileOutputStream(targetFile).use { out ->
+                    input.copyTo(out, bufferSize = 32768)
+                    out.flush()
+                }
+            }
+            return "Download/StardewNW/${targetFile.name}"
+        }
     }
 }

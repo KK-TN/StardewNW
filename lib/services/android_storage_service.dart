@@ -376,4 +376,25 @@ class AndroidStorageService {
     );
     return res ?? 0;
   }
+
+  /// 将已下载的 MOD 压缩包导出至手机公共 Download/StardewNW 目录（Android 10+ 走 MediaStore 零权限要求）
+  static Future<String> exportFileToDownloads({
+    required String sourcePath,
+    required String displayName,
+  }) async {
+    if (!Platform.isAndroid) {
+      throw UnsupportedError('仅 Android 平台支持 MediaStore.Downloads 导出');
+    }
+    final res = await _channel.invokeMethod<String>(
+      'exportFileToDownloads',
+      {
+        'sourcePath': sourcePath,
+        'displayName': displayName,
+      },
+    );
+    if (res == null || res.trim().isEmpty) {
+      throw Exception('导出文件未返回保存路径');
+    }
+    return res;
+  }
 }

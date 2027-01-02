@@ -10,8 +10,10 @@ import 'package:stardew_nw/services/announcement_service.dart';
 import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/asset_patch_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
+import 'package:stardew_nw/services/local_mod_catalog_service.dart';
 import 'package:stardew_nw/services/local_mod_patcher_service.dart';
 import 'package:stardew_nw/services/mod_conflict_service.dart';
+import 'package:stardew_nw/services/mod_export_service.dart';
 import 'package:stardew_nw/services/mod_localization_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
@@ -1466,6 +1468,245 @@ Fixed a crash in 1.6.
       } finally {
         await tmpDir.delete(recursive: true);
       }
+    });
+  });
+
+  group('ModExportService 下载完成压缩包导出到本地测试', () {
+    test('能通过文件头魔数识别无后缀 UUID 缓存包的真实格式，生成合法文件名并防覆盖', () async {
+      // 1. 魔数识别 ZIP / RAR / 7Z（模拟 N 网新版 CDN 无后缀 UUID 文件）
+      expect(
+        ModExportService.detectArchiveExtension(
+          [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00],
+          fallbackName: '49_65_88_4965883d-1234-5678',
+        ),
+        '.zip',
+      );
+      expect(
+        ModExportService.detectArchiveExtension(
+          [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00],
+          fallbackName: 'no_ext_uuid_file',
+        ),
+        '.rar',
+      );
+      expect(
+        ModExportService.detectArchiveExtension(
+          [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04],
+          fallbackName: 'no_ext_uuid_file',
+        ),
+        '.7z',
+      );
+
+      // 2. 合法可读导出文件名生成（剥离非法字符、不重复拼接、自动补全 #modId 与后缀）
+      final built1 = ModExportService.buildExportFileName(
+        modName: 'Lookup Anything: 1.6?',
+        fileName: 'Lookup Anything 1.55.0.zip',
+        modId: 541,
+        extension: '.zip',
+      );
+      expect(built1.contains(':'), isFalse);
+      expect(built1.contains('?'), isFalse);
+      expect(built1, endsWith('(#541).zip'));
+
+      final built2 = ModExportService.buildExportFileName(
+        modName: 'Stardew Valley Expanded',
+        fileName: 'Grandpa Farm',
+        modId: 3753,
+        extension: '.rar',
+      );
+      expect(built2, 'Stardew Valley Expanded - Grandpa Farm (#3753).rar');
+
+      // 3. 真实临时目录魔数探测 + 重名防覆盖路径生成
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_export_');
+      try {
+        final rawUuidFile = File(p.join(tmpDir.path, 'abc_uuid_no_ext'));
+        await rawUuidFile.writeAsBytes([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]);
+        final ext = await ModExportService.detectArchiveExtensionFromFile(
+          rawUuidFile.path,
+        );
+        expect(ext, '.7z');
+
+        final existing = File(p.join(tmpDir.path, 'SVE (#3753).zip'));
+        await existing.writeAsBytes([1, 2, 3]);
+        final uniquePath = ModExportService.resolveUniqueFilePath(
+          tmpDir.path,
+          'SVE (#3753).zip',
+        );
+        expect(p.basename(uniquePath), 'SVE (#3753) (1).zip');
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+  });
+
+  group('LocalModCatalogService 原 MOD 精准回源匹配与大厅同款分类测试', () {
+    test('能还原列表已汉化括号（含嵌套括号）并正确提取子包搜索主干词', () {
+      // 用户真实反馈场景：被方案 A 汉化包裹的子模块名
+      expect(
+        LocalModCatalogService.extractOriginalEnglishName(
+          '青梅竹马卡洛琳 - 肖像 (Childhood Sweetheart Caroline - Portrait)',
+        ),
+        'Childhood Sweetheart Caroline - Portrait',
+      );
+      // 嵌套括号不截断
+      expect(
+        LocalModCatalogService.extractOriginalEnglishName(
+          '青梅竹马卡洛琳（大修） (Childhood Sweetheart Caroline (Overhaul))',
+        ),
+        'Childhood Sweetheart Caroline (Overhaul)',
+      );
+
+      final candidates = LocalModCatalogService.buildSearchCandidates(
+        rawName: '青梅竹马卡洛琳 - 肖像 (Childhood Sweetheart Caroline - Portrait)',
+        folderName: '[CP] Childhood Sweetheart Caroline - Portrait',
+      );
+      expect(candidates, isNotEmpty);
+      expect(candidates.first, 'Childhood Sweetheart Caroline');
+    });
+
+    test('无 nexusId 的子模块能通过同目录兄弟模组 / 下载历史零网络反查，且远程择优不误跳翻译包', () {
+      const portraitSubMod = LocalModMeta(
+        folderName: '[CP] Childhood Sweetheart Caroline - Portrait',
+        name: '青梅竹马卡洛琳 - 肖像 (Childhood Sweetheart Caroline - Portrait)',
+        author: 'sorkrim AND Solariaze',
+        description: 'CSC肖像',
+        uniqueId: 'sorkrim.CSC.Portrait',
+        nexusId: 0,
+      );
+      const mainOverhaulMod = LocalModMeta(
+        folderName: '[CP] Childhood Sweetheart Caroline',
+        name: '青梅竹马卡洛琳（大修） (Childhood Sweetheart Caroline (Overhaul))',
+        author: 'sorkrim',
+        description: 'Caroline overhaul',
+        uniqueId: 'sorkrim.CSC',
+        nexusId: 16220,
+      );
+
+      // 1. 兄弟模组零网络反查：瞬间命中主包 #16220
+      final viaSibling = LocalModCatalogService.resolveLocalNexusId(
+        target: portraitSubMod,
+        allLocalMods: const [portraitSubMod, mainOverhaulMod],
+      );
+      expect(viaSibling, 16220);
+
+      // 2. 无兄弟模组时通过本机下载记录反查命中 #16220
+      final viaDownload = LocalModCatalogService.resolveLocalNexusId(
+        target: portraitSubMod,
+        allLocalMods: const [portraitSubMod],
+        downloads: [
+          DownloadedModRecord(
+            modId: 16220,
+            modName: 'Childhood Sweetheart Caroline (Overhaul)',
+            fileName: 'Childhood Sweetheart Caroline 1.6.zip',
+            localPath: '',
+            downloadedAt: DateTime(2027, 1, 1),
+            installed: true,
+          ),
+        ],
+      );
+      expect(viaDownload, 16220);
+
+      // 3. 远程搜索结果打分：优先命中原作者主包 #16220，绝不误跳第三方外语翻译包 #29999
+      final picked = LocalModCatalogService.pickBestRemoteMatch(
+        target: portraitSubMod,
+        candidates: const [
+          NexusMod(
+            modId: 29999,
+            name: 'Childhood Sweetheart Caroline - Korean Translation',
+            summary: 'Korean translation',
+            description: '',
+            author: 'SomeTranslator',
+            version: '1.0',
+            pictureUrl: '',
+            endorsements: 120,
+            downloads: 5000,
+            categoryName: 'Characters',
+            updatedAt: null,
+            createdAt: null,
+          ),
+          NexusMod(
+            modId: 16220,
+            name: 'Childhood Sweetheart Caroline (Overhaul)',
+            summary: 'Caroline dialogue and portrait overhaul',
+            description: '',
+            author: 'sorkrim',
+            version: '1.6',
+            pictureUrl: '',
+            endorsements: 8000,
+            downloads: 120000,
+            categoryName: 'Characters',
+            updatedAt: null,
+            createdAt: null,
+          ),
+        ],
+      );
+      expect(picked?.modId, 16220);
+    });
+
+    test('本地模组大厅分类映射与持久化缓存完全对齐 MOD 广场 8 大类', () async {
+      // 1. N 网官方分类映射
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Portraits'), 'characters');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Expansions'), 'expansions');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Visuals and Graphics'), 'visuals');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Gameplay Mechanics'), 'gameplay');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Crops'), 'farm');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Modding Tools'), 'tools');
+      expect(LocalModCatalogService.mapRawNexusCategoryToGroupId('Miscellaneous'), 'misc');
+
+      // 2. 离线启发式分类兜底（无官方缓存时立刻归入对应大类）
+      expect(
+        LocalModCatalogService.classifyCategoryGroupId(
+          mod: const LocalModMeta(
+            folderName: '[CP] Caroline Portrait',
+            name: '青梅竹马卡洛琳 - 肖像 (Childhood Sweetheart Caroline - Portrait)',
+            author: 'sorkrim',
+            description: 'CSC肖像',
+            uniqueId: 'sorkrim.CSC.Portrait',
+            nexusId: 0,
+          ),
+        ),
+        'characters',
+      );
+      expect(
+        LocalModCatalogService.classifyCategoryGroupId(
+          mod: const LocalModMeta(
+            folderName: 'ContentPatcher',
+            name: 'Content Patcher',
+            author: 'Pathoschild',
+            description: 'Loads content packs',
+            uniqueId: 'Pathoschild.ContentPatcher',
+            nexusId: 1915,
+            hasDll: true,
+          ),
+        ),
+        'tools',
+      );
+      expect(
+        LocalModCatalogService.classifyCategoryGroupId(
+          mod: const LocalModMeta(
+            folderName: 'Automate',
+            name: 'Automate',
+            author: 'Pathoschild',
+            description: 'Automate machines',
+            uniqueId: 'Pathoschild.Automate',
+            nexusId: 1063,
+            hasDll: true,
+          ),
+        ),
+        'gameplay',
+      );
+
+      // 3. SettingsService 分类持久化缓存验证
+      SharedPreferences.setMockInitialValues({});
+      final svc = SettingsService();
+      await svc.init();
+      await svc.cacheModCategories({16220: 'Portraits', 3753: 'Expansions'});
+      expect(svc.getCachedModCategory(16220), 'Portraits');
+      expect(svc.getCachedModCategory(3753), 'Expansions');
+
+      // 重新加载验证持久化落盘
+      final svc2 = SettingsService();
+      await svc2.init();
+      expect(svc2.getCachedModCategory(16220), 'Portraits');
     });
   });
 }

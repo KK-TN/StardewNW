@@ -126,6 +126,58 @@ class NexusApiService {
     return ModPageResult(mods: list, totalCount: totalCount);
   }
 
+  /// 批量按 MOD 编号列表轻量查询官方原始分类名（单次请求查 25 个，用于本地模组精准对齐大厅分类）
+  Future<Map<int, String>> fetchModCategoriesByIds(List<int> modIds) async {
+    final uniqueIds = modIds.where((id) => id > 0).toSet().toList();
+    if (uniqueIds.isEmpty) return const {};
+
+    final result = <int, String>{};
+    const batchSize = 25;
+    for (int i = 0; i < uniqueIds.length; i += batchSize) {
+      final chunk = uniqueIds.sublist(
+        i,
+        (i + batchSize) > uniqueIds.length ? uniqueIds.length : i + batchSize,
+      );
+      final idOrFilters = chunk
+          .map((id) => '{ value: "$id", op: EQUALS }')
+          .join(', ');
+      final query = '''
+      query FetchModCategoriesBatch {
+        mods(
+          filter: {
+            op: AND
+            gameId: { value: "$stardewGameId", op: EQUALS }
+            filter: [{ op: OR, modId: [$idOrFilters] }]
+          }
+          count: ${chunk.length}
+        ) {
+          nodes {
+            modId
+            modCategory {
+              name
+            }
+          }
+        }
+      }
+      ''';
+      try {
+        final data = await _postGraphql(query);
+        final nodes = (data['mods']?['nodes'] as List<dynamic>?) ?? const [];
+        for (final node in nodes) {
+          if (node is! Map<String, dynamic>) continue;
+          final id = int.tryParse(node['modId']?.toString() ?? '') ?? 0;
+          final cat = (node['modCategory']?['name'] ?? '').toString().trim();
+          if (id > 0 && cat.isNotEmpty) {
+            result[id] = cat;
+          }
+        }
+      } catch (_) {
+        // 单批网络异常不影响已查到的数据与离线分类兜底
+      }
+    }
+    return result;
+  }
+
   /// 从 MOD 英文名中提取最具主题区分度的 1~2 个核心关键词（供「类似 MOD」推荐检索）
   static List<String> extractSimilarityKeywords(String rawName) {
     final cleaned = rawName
