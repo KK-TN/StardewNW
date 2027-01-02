@@ -33,7 +33,7 @@ class AppReleaseInfo {
 /// 具备双通道容灾：优先 GitHub REST API；若公共代理节点触发 403 API 限流，
 /// 自动无感降级到 `releases/latest` 网页 302 重定向解析，永不限流！
 class AppUpdateService extends ChangeNotifier {
-  static const String currentVersion = '1.14.0';
+  static const String currentVersion = '1.14.2';
   static const String latestReleaseApi =
       'https://api.github.com/repos/KK-TN/StardewNW/releases/latest';
   static const String latestReleasePage =
@@ -239,11 +239,20 @@ class AppUpdateService extends ChangeNotifier {
       await updateDir.create(recursive: true);
     }
 
-    final fileName = release.assetName ??
-        (Platform.isAndroid
-            ? 'StardewNW-v${release.latestVersion}.apk'
-            : 'StardewNW-v${release.latestVersion}-Windows-x64.zip');
+    final safeVer = release.latestVersion
+        .replaceAll(RegExp(r'[^0-9A-Za-z._\-]'), '_');
+    final fileName = Platform.isAndroid
+        ? 'StardewNW-v$safeVer.apk'
+        : (Platform.isWindows
+            ? 'StardewNW-v$safeVer-Windows-x64.zip'
+            : (release.assetName ?? 'StardewNW-v$safeVer.bin'));
     final savePath = p.join(updateDir.path, fileName);
+    final oldFile = File(savePath);
+    if (await oldFile.exists()) {
+      try {
+        await oldFile.delete();
+      } catch (_) {}
+    }
 
     // 下载前主动刷新一次 Windows 系统代理探测（防止用户刚开启加速器软件）
     if (Platform.isWindows) {

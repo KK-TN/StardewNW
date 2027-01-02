@@ -2880,5 +2880,19 @@ Fixed a crash in 1.6.
       final victimIssue = report.issues.firstWhere((i) => i.modName == 'VictimPack');
       expect(victimIssue.zhTitle, contains('加载失败'));
     });
+
+    test('防呆校验：AppUpdateService.currentVersion 必须与 pubspec.yaml 的版本号完全一致', () {
+      final pubspecFile = File('pubspec.yaml');
+      expect(pubspecFile.existsSync(), isTrue);
+      final raw = pubspecFile.readAsStringSync();
+      final m = RegExp(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)', multiLine: true)
+          .firstMatch(raw);
+      expect(m, isNotNull);
+      expect(
+        AppUpdateService.currentVersion,
+        m!.group(1),
+        reason: '发版时必须同步更新 AppUpdateService.currentVersion 与 pubspec.yaml！',
+      );
+    });
   });
 }

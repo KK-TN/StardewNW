@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import '../models/mod_models.dart';
+import 'app_update_service.dart';
 import 'local_mod_health_service.dart';
 import 'system_proxy_service.dart';
 
@@ -305,7 +306,7 @@ class NexusApiService {
             headers: const {
               'Content-Type': 'application/json',
               'Accept': 'application/json',
-              'User-Agent': 'StardewNW/1.14.0',
+              'User-Agent': 'StardewNW/${AppUpdateService.currentVersion}',
             },
           ),
         );
