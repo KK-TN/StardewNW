@@ -77,12 +77,17 @@ class LocalModI18nProbe {
     this.manifestRelPath = '',
     this.hasManifestBackup = false,
     this.dependencyUniqueIds = const [],
+    this.requiredDependencyUniqueIds = const [],
     this.allUniqueIds = const [],
     this.i18nLanguages = const [],
     this.hasContentJson = false,
     this.contentHasChinese = false,
     this.contentHasTextKeys = false,
     this.hasDll = false,
+    this.configRelPath = '',
+    this.contentJsonRelPath = '',
+    this.hasConfigSchema = false,
+    this.hasConfigBackup = false,
   });
 
   final bool hasI18nFolder;
@@ -103,8 +108,11 @@ class LocalModI18nProbe {
   /// 是否存在 manifest.json.stardewnw_orig 原版备份（代表列表名已被汉化，支持一键还原）
   final bool hasManifestBackup;
 
-  /// 从 manifest.json 的 Dependencies/ContentPackFor 以及 content.json 的 HasMod 提取的依赖 UniqueID 列表
+  /// 从 manifest.json 的 Dependencies/ContentPackFor 以及 content.json 的 HasMod 提取的依赖 UniqueID 列表（含可选依赖）
   final List<String> dependencyUniqueIds;
+
+  /// 严格必选前置 UniqueID 列表（仅含 ContentPackFor 与 IsRequired != false 的 Dependencies，用于缺失前置体检防误报）
+  final List<String> requiredDependencyUniqueIds;
 
   /// 该 MOD 顶层及内部子组件全部 manifest.json 的 UniqueID 列表（兼容多子组件大扩展包）
   final List<String> allUniqueIds;
@@ -114,9 +122,26 @@ class LocalModI18nProbe {
   final bool contentHasTextKeys;
   final bool hasDll;
 
+  /// 相对该 MOD 根目录的主 config.json 路径（若已生成）
+  final String configRelPath;
+
+  /// 相对该 MOD 根目录的主 content.json 路径（供解析 Content Patcher ConfigSchema）
+  final String contentJsonRelPath;
+
+  /// content.json 是否声明了非空的 ConfigSchema（未进游戏也能可视化预设并自动生成 config.json）
+  final bool hasConfigSchema;
+
+  /// 是否存在 config.json.stardewnw_orig 原版备份（支持一键恢复修改前配置）
+  final bool hasConfigBackup;
+
+  /// 该本地模组是否支持在「模组配置中心」进行可视化参数调节
+  bool get isConfigurable => configRelPath.isNotEmpty || hasConfigSchema;
+
   factory LocalModI18nProbe.fromMap(Map<String, dynamic> m) {
     final langsRaw = m['i18nLanguages'] as List<dynamic>? ?? const [];
     final depsRaw = m['dependencyUniqueIds'] as List<dynamic>? ?? const [];
+    final reqDepsRaw =
+        m['requiredDependencyUniqueIds'] as List<dynamic>? ?? const [];
     final allUidsRaw = m['allUniqueIds'] as List<dynamic>? ?? const [];
     return LocalModI18nProbe(
       hasI18nFolder: m['hasI18nFolder'] == true,
@@ -127,12 +152,18 @@ class LocalModI18nProbe {
       manifestRelPath: (m['manifestRelPath'] ?? '').toString(),
       hasManifestBackup: m['hasManifestBackup'] == true,
       dependencyUniqueIds: depsRaw.map((e) => e.toString()).toList(),
+      requiredDependencyUniqueIds:
+          reqDepsRaw.map((e) => e.toString()).toList(),
       allUniqueIds: allUidsRaw.map((e) => e.toString()).toList(),
       i18nLanguages: langsRaw.map((e) => e.toString()).toList(),
       hasContentJson: m['hasContentJson'] == true,
       contentHasChinese: m['contentHasChinese'] == true,
       contentHasTextKeys: m['contentHasTextKeys'] == true,
       hasDll: m['hasDll'] == true,
+      configRelPath: (m['configRelPath'] ?? '').toString(),
+      contentJsonRelPath: (m['contentJsonRelPath'] ?? '').toString(),
+      hasConfigSchema: m['hasConfigSchema'] == true,
+      hasConfigBackup: m['hasConfigBackup'] == true,
     );
   }
 }
@@ -369,6 +400,8 @@ class ModLocalizationService {
     bool hasManifestBackup = false;
     final depUids = <String>[];
     final depSeenLower = <String>{};
+    final reqDepUids = <String>[];
+    final reqDepSeenLower = <String>{};
     final allUids = <String>[];
     final uidSeenLower = <String>{};
     final i18nLangs = <String>{};
@@ -376,16 +409,23 @@ class ModLocalizationService {
     bool contentHasZh = false;
     bool contentHasTextKeys = false;
     bool hasDll = false;
+    String configRelPath = '';
+    String contentJsonRelPath = '';
+    bool hasConfigSchema = false;
+    bool hasConfigBackup = false;
     int extraJsonChecked = 0;
 
-    void addDepUid(String raw) {
+    void addDepUid(String raw, {bool required = false}) {
       for (final part in raw.split(',')) {
         final u = part.trim();
-        if (u.isNotEmpty &&
-            !u.contains(' ') &&
-            u.contains('.') &&
-            depSeenLower.add(u.toLowerCase())) {
-          depUids.add(u);
+        if (u.isNotEmpty && !u.contains(' ') && u.contains('.')) {
+          final lower = u.toLowerCase();
+          if (depSeenLower.add(lower)) {
+            depUids.add(u);
+          }
+          if (required && reqDepSeenLower.add(lower)) {
+            reqDepUids.add(u);
+          }
         }
       }
     }
@@ -503,12 +543,21 @@ class ModLocalizationService {
                   final uid = (mObj['UniqueID'] ?? '').toString();
                   addSelfUid(uid);
                   final cpf = mObj['ContentPackFor'];
-                  if (cpf is Map) addDepUid((cpf['UniqueID'] ?? '').toString());
+                  if (cpf is Map) {
+                    addDepUid(
+                      (cpf['UniqueID'] ?? '').toString(),
+                      required: true,
+                    );
+                  }
                   final deps = mObj['Dependencies'];
                   if (deps is List) {
                     for (final d in deps) {
                       if (d is Map) {
-                        addDepUid((d['UniqueID'] ?? '').toString());
+                        final isReq = d['IsRequired'] != false;
+                        addDepUid(
+                          (d['UniqueID'] ?? '').toString(),
+                          required: isReq,
+                        );
                       }
                     }
                   }
@@ -516,13 +565,31 @@ class ModLocalizationService {
               } catch (_) {}
             } else if (lower.endsWith('.dll')) {
               hasDll = true;
+            } else if (lower == 'config.json' && depth <= 2) {
+              if (configRelPath.isEmpty || depth == 0) {
+                configRelPath = relOf(entity.path);
+                if (await File('${entity.path}.stardewnw_orig').exists()) {
+                  hasConfigBackup = true;
+                }
+              }
             } else if (lower == 'content.json') {
               hasContentJson = true;
+              if (depth <= 2 && (contentJsonRelPath.isEmpty || depth == 0)) {
+                contentJsonRelPath = relOf(entity.path);
+              }
               final sample = await readHeadAndTailText(entity, 65536);
               if (sample.isNotEmpty) {
                 final analysis = analyzeContentJsonText(sample);
                 if (analysis.hasChinese) contentHasZh = true;
                 if (analysis.hasTextKeys) contentHasTextKeys = true;
+                if (!hasConfigSchema &&
+                    depth <= 2 &&
+                    RegExp(
+                      r'"ConfigSchema"\s*:\s*\{[^}]*"',
+                      caseSensitive: false,
+                    ).hasMatch(sample)) {
+                  hasConfigSchema = true;
+                }
                 // 提取独立汉化包在 content.json 里通过 "HasMod" 指向的原 MOD UniqueID
                 for (final m in hasModReg.allMatches(sample)) {
                   addDepUid(m.group(1) ?? '');
@@ -557,12 +624,17 @@ class ModLocalizationService {
       manifestRelPath: manifestRelPath,
       hasManifestBackup: hasManifestBackup,
       dependencyUniqueIds: depUids,
+      requiredDependencyUniqueIds: reqDepUids,
       allUniqueIds: allUids,
       i18nLanguages: i18nLangs.toList(),
       hasContentJson: hasContentJson,
       contentHasChinese: contentHasZh,
       contentHasTextKeys: contentHasTextKeys,
       hasDll: hasDll,
+      configRelPath: configRelPath,
+      contentJsonRelPath: contentJsonRelPath,
+      hasConfigSchema: hasConfigSchema,
+      hasConfigBackup: hasConfigBackup,
     );
   }
 

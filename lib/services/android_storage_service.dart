@@ -277,6 +277,20 @@ class AndroidStorageService {
     return res ?? false;
   }
 
+  /// 通过 Shizuku 读取手机端 SMAPI 最新运行/崩溃日志（SMAPI-latest.txt / SMAPI-crash.txt）
+  static Future<Map<String, dynamic>> shizukuReadSmapiErrorLog({
+    String modsDir = smapiDefaultModsDir,
+  }) async {
+    final jsonStr = await _channel.invokeMethod<String>(
+      'shizukuReadSmapiErrorLog',
+      {'modsDir': modsDir},
+    );
+    if (jsonStr == null || jsonStr.isEmpty) return const {'found': false};
+    final decoded = jsonDecode(jsonStr);
+    if (decoded is Map<String, dynamic>) return decoded;
+    return const {'found': false};
+  }
+
   // ==================== 基础存储 & Cookie & SAF 通道 ====================
 
   static Future<bool> hasAllFilesAccess() async {

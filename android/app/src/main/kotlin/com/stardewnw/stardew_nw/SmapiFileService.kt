@@ -440,9 +440,67 @@ class SmapiFileService : ISmapiFileService.Stub {
         if (!target.exists() || !target.isFile) return ""
         if (!target.canonicalPath.startsWith(modRoot.canonicalPath)) return ""
         return try {
-            target.readText(Charsets.UTF_8)
+            val maxBytes = 450 * 1024L
+            if (target.length() <= maxBytes) {
+                target.readText(Charsets.UTF_8)
+            } else if (target.name.equals("content.json", ignoreCase = true)) {
+                // 超大 content.json（如 SVE）只精准提取 ConfigSchema 区块，避免超出 Android Binder 1MB 限制
+                extractConfigSchemaJsonSnippet(target)
+            } else {
+                java.io.RandomAccessFile(target, "r").use { raf ->
+                    val buf = ByteArray(maxBytes.toInt())
+                    raf.readFully(buf)
+                    String(buf, Charsets.UTF_8)
+                }
+            }
         } catch (_: Exception) {
             ""
+        }
+    }
+
+    /**
+     * 从超大 content.json 中按字符串/大括号状态机精准提取顶层 "ConfigSchema": { ... } 区块并包装为合法 JSON 返回。
+     */
+    private fun extractConfigSchemaJsonSnippet(file: File): String {
+        return try {
+            val text = file.readText(Charsets.UTF_8)
+            val keyRegex = Regex("\"ConfigSchema\"\\s*:\\s*\\{", RegexOption.IGNORE_CASE)
+            val match = keyRegex.find(text) ?: return "{}"
+            val openBraceIdx = text.indexOf('{', match.range.first)
+            if (openBraceIdx < 0) return "{}"
+            var depth = 0
+            var inStr = false
+            var escaped = false
+            var endIdx = -1
+            for (i in openBraceIdx until text.length) {
+                val c = text[i]
+                if (inStr) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inStr = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                endIdx = i
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (endIdx <= openBraceIdx) return "{}"
+            val snippet = text.substring(openBraceIdx, endIdx + 1)
+            "{\"ConfigSchema\":$snippet}"
+        } catch (_: Exception) {
+            "{}"
         }
     }
 
@@ -665,12 +723,18 @@ class SmapiFileService : ISmapiFileService.Stub {
         val i18nLangs = linkedSetOf<String>()
         val depUids = linkedSetOf<String>()
         val depSeenLower = hashSetOf<String>()
+        val reqDepUids = linkedSetOf<String>()
+        val reqDepSeenLower = hashSetOf<String>()
         val allUids = linkedSetOf<String>()
         val uidSeenLower = hashSetOf<String>()
         var hasContentJson = false
         var contentHasZh = false
         var contentHasTextKeys = false
         var hasDll = false
+        var configRelPath = ""
+        var contentJsonRelPath = ""
+        var hasConfigSchema = false
+        var hasConfigBackup = false
         var extraJsonChecked = 0
 
         val modRootPrefix = modDir.absolutePath.trimEnd(File.separatorChar) + File.separator
@@ -687,15 +751,22 @@ class SmapiFileService : ISmapiFileService.Stub {
         val cnCharRegex = Regex("[\\u4e00-\\u9fa5]")
         val zhLangCondRegex = Regex("\"Language\"\\s*:\\s*\"zh\"", RegexOption.IGNORE_CASE)
         val hasModRegex = Regex("\"HasMod\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        val configSchemaRegex = Regex("\"ConfigSchema\"\\s*:\\s*\\{[^}]*\"", RegexOption.IGNORE_CASE)
 
         fun relOf(f: File): String = f.absolutePath.removePrefix(modRootPrefix).replace("\\", "/")
 
-        fun addDepUid(raw: String?) {
+        fun addDepUid(raw: String?, required: Boolean = false) {
             if (raw.isNullOrBlank()) return
             for (part in raw.split(",")) {
                 val u = part.trim()
-                if (u.isNotEmpty() && !u.contains(" ") && u.contains(".") && depSeenLower.add(u.lowercase())) {
-                    depUids.add(u)
+                if (u.isNotEmpty() && !u.contains(" ") && u.contains(".")) {
+                    val lower = u.lowercase()
+                    if (depSeenLower.add(lower)) {
+                        depUids.add(u)
+                    }
+                    if (required && reqDepSeenLower.add(lower)) {
+                        reqDepUids.add(u)
+                    }
                 }
             }
         }
@@ -784,18 +855,33 @@ class SmapiFileService : ISmapiFileService.Stub {
                         val mObj = parseManifest(item)
                         if (mObj != null) {
                             addSelfUid(mObj.optString("UniqueID"))
-                            mObj.optJSONObject("ContentPackFor")?.let { addDepUid(it.optString("UniqueID")) }
+                            mObj.optJSONObject("ContentPackFor")?.let {
+                                addDepUid(it.optString("UniqueID"), required = true)
+                            }
                             val deps = mObj.optJSONArray("Dependencies")
                             if (deps != null) {
                                 for (i in 0 until deps.length()) {
-                                    deps.optJSONObject(i)?.let { addDepUid(it.optString("UniqueID")) }
+                                    deps.optJSONObject(i)?.let { d ->
+                                        val isReq = d.optBoolean("IsRequired", true)
+                                        addDepUid(d.optString("UniqueID"), required = isReq)
+                                    }
                                 }
                             }
                         }
                     } else if (lower.endsWith(".dll")) {
                         hasDll = true
+                    } else if (lower == "config.json" && depth <= 2) {
+                        if (configRelPath.isEmpty() || depth == 0) {
+                            configRelPath = relOf(item)
+                            if (File(item.absolutePath + ".stardewnw_orig").exists()) {
+                                hasConfigBackup = true
+                            }
+                        }
                     } else if (lower == "content.json") {
                         hasContentJson = true
+                        if (depth <= 2 && (contentJsonRelPath.isEmpty() || depth == 0)) {
+                            contentJsonRelPath = relOf(item)
+                        }
                         val sample = readHeadAndTailText(item, 65536)
                         if (sample.isNotEmpty()) {
                             val cnCount = cnCharRegex.findAll(sample).take(4).count()
@@ -804,6 +890,9 @@ class SmapiFileService : ISmapiFileService.Stub {
                             }
                             if (textKeyRegex.containsMatchIn(sample)) {
                                 contentHasTextKeys = true
+                            }
+                            if (!hasConfigSchema && depth <= 2 && configSchemaRegex.containsMatchIn(sample)) {
+                                hasConfigSchema = true
                             }
                             for (m in hasModRegex.findAll(sample)) {
                                 addDepUid(m.groupValues[1])
@@ -839,6 +928,9 @@ class SmapiFileService : ISmapiFileService.Stub {
         val depArr = JSONArray()
         for (u in depUids) depArr.put(u)
         outObj.put("dependencyUniqueIds", depArr)
+        val reqDepArr = JSONArray()
+        for (u in reqDepUids) reqDepArr.put(u)
+        outObj.put("requiredDependencyUniqueIds", reqDepArr)
         val allUidArr = JSONArray()
         for (u in allUids) allUidArr.put(u)
         outObj.put("allUniqueIds", allUidArr)
@@ -846,5 +938,78 @@ class SmapiFileService : ISmapiFileService.Stub {
         outObj.put("contentHasChinese", contentHasZh)
         outObj.put("contentHasTextKeys", contentHasTextKeys)
         outObj.put("hasDll", hasDll)
+        outObj.put("configRelPath", configRelPath)
+        outObj.put("contentJsonRelPath", contentJsonRelPath)
+        outObj.put("hasConfigSchema", hasConfigSchema)
+        outObj.put("hasConfigBackup", hasConfigBackup)
+    }
+
+    /**
+     * 通过 Shizuku 特权通道读取手机端 SMAPI 最新运行/崩溃日志（SMAPI-latest.txt / SMAPI-crash.txt）。
+     * 对超大日志自动截断保留头 160KB + 尾 320KB，确保绝不超出 Android Binder IPC 事务大小限制。
+     */
+    override fun readSmapiErrorLog(modsDirPath: String?): String {
+        val candidates = linkedSetOf<File>()
+        if (!modsDirPath.isNullOrBlank()) {
+            val modsDir = File(modsDirPath)
+            val parent = modsDir.parentFile
+            if (parent != null) {
+                candidates.add(File(parent, "ErrorLogs/SMAPI-latest.txt"))
+                candidates.add(File(parent, "ErrorLogs/SMAPI-crash.txt"))
+                candidates.add(File(parent, "SMAPI-latest.txt"))
+            }
+        }
+        val commonDirs = listOf(
+            "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/ErrorLogs",
+            "/storage/emulated/0/Android/data/com.zane.stardewvalley/files/ErrorLogs",
+            "/storage/emulated/0/StardewValley/ErrorLogs",
+            "/storage/emulated/0/SMAPI Installer/ErrorLogs"
+        )
+        for (d in commonDirs) {
+            candidates.add(File(d, "SMAPI-latest.txt"))
+            candidates.add(File(d, "SMAPI-crash.txt"))
+        }
+
+        val existing = candidates.filter { it.exists() && it.isFile && it.length() > 0L }
+        val target = existing.maxByOrNull { it.lastModified() }
+        val out = JSONObject()
+        if (target == null) {
+            out.put("found", false)
+            out.put("path", "")
+            out.put("content", "")
+            return out.toString()
+        }
+
+        val content = try {
+            val maxHead = 160 * 1024
+            val maxTail = 320 * 1024
+            val len = target.length()
+            if (len <= (maxHead + maxTail).toLong()) {
+                target.readText(Charsets.UTF_8)
+            } else {
+                java.io.RandomAccessFile(target, "r").use { raf ->
+                    val headBuf = ByteArray(maxHead)
+                    raf.readFully(headBuf)
+                    raf.seek(len - maxTail.toLong())
+                    val tailBuf = ByteArray(maxTail)
+                    raf.readFully(tailBuf)
+                    String(headBuf, Charsets.UTF_8) +
+                        "\n... [日志过长，已自动保留开头模组清单与末尾崩溃红字] ...\n" +
+                        String(tailBuf, Charsets.UTF_8)
+                }
+            }
+        } catch (e: Exception) {
+            out.put("found", false)
+            out.put("error", e.message ?: e.toString())
+            out.put("path", target.absolutePath)
+            out.put("content", "")
+            return out.toString()
+        }
+
+        out.put("found", true)
+        out.put("path", target.absolutePath)
+        out.put("lastModifiedMs", target.lastModified())
+        out.put("content", content)
+        return out.toString()
     }
 }

@@ -9,14 +9,19 @@ import '../../models/mod_models.dart';
 import '../../services/android_storage_service.dart';
 import '../../services/download_manager_service.dart';
 import '../../services/local_mod_catalog_service.dart';
+import '../../services/local_mod_health_service.dart';
 import '../../services/local_mod_patcher_service.dart';
 import '../../services/mod_installer_service.dart';
 import '../../services/mod_localization_service.dart';
+import '../../services/mod_share_list_service.dart';
 import '../../services/nexus_api_service.dart';
 import '../../services/settings_service.dart';
 import '../../services/smapi_compat_service.dart';
 import '../../services/translation_service.dart';
 import '../theme/stardew_theme.dart';
+import '../widgets/local_mods_tools_sheets.dart';
+import '../widgets/mod_archive_install_helper.dart';
+import 'mod_config_center_page.dart';
 import 'mod_detail_page.dart';
 
 /// 本地已安装模组条目模型（含从 manifest.json UpdateKeys 提取的精确 Nexus Mod ID 与本地汉化探针）
@@ -77,11 +82,14 @@ class _LocalModsPageState extends State<LocalModsPage> {
   Map<String, LocalModAuditResult> _auditResults = {};
   Map<String, String> _modCategoryGroups = {};
   Map<String, int> _resolvedNexusIds = {};
+  Map<String, LocalModUpdateInfo> _availableUpdates = {};
+  Map<String, ModDependencyAuditEntry> _missingDepEntries = {};
   final Set<String> _resolvingJump = {};
   bool _scanning = false;
+  bool _checkingUpdates = false;
   bool _pendingRefresh = false;
   String? _scanError;
-  int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化
+  int _filterState = 0; // 0: 全部, 1: 已启用, 2: 已禁用, 3: 缺汉化, 4: 可更新, 5: 缺前置
   String _selectedCategoryGroupId = 'all';
   ShizukuStatus _shizukuStatus = ShizukuStatus.unsupported;
 
@@ -356,6 +364,28 @@ class _LocalModsPageState extends State<LocalModsPage> {
     });
   }
 
+  List<LocalModHealthInput> _buildHealthInputs(
+    List<LocalInstalledMod> list, {
+    Map<String, int>? resolvedOverride,
+  }) {
+    final resMap = resolvedOverride ?? _resolvedNexusIds;
+    return list
+        .map(
+          (m) => LocalModHealthInput(
+            folderName: m.folderName,
+            name: m.name,
+            version: m.version,
+            uniqueId: m.uniqueId,
+            effectiveNexusId:
+                m.nexusId > 0 ? m.nexusId : (resMap[m.folderName] ?? 0),
+            enabled: m.enabled,
+            allUniqueIds: m.probe.allUniqueIds,
+            requiredDependencyUniqueIds: m.probe.requiredDependencyUniqueIds,
+          ),
+        )
+        .toList();
+  }
+
   void _applyScannedMods(List<LocalInstalledMod> found) {
     found.sort((a, b) {
       if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
@@ -363,12 +393,21 @@ class _LocalModsPageState extends State<LocalModsPage> {
     });
     final auditMap = _computeAuditResults(found);
     final catalog = _computeLocalCatalog(found);
+    final depAudit = LocalModHealthService.auditMissingDependencies(
+      _buildHealthInputs(found, resolvedOverride: catalog.resolvedIds),
+    );
+    // 清理已卸载模组遗留的旧更新角标
+    final folderSet = found.map((e) => e.folderName).toSet();
+    final keptUpdates = Map<String, LocalModUpdateInfo>.from(_availableUpdates)
+      ..removeWhere((k, _) => !folderSet.contains(k));
     if (!mounted) return;
     setState(() {
       _mods = found;
       _auditResults = auditMap;
       _resolvedNexusIds = catalog.resolvedIds;
       _modCategoryGroups = catalog.categoryGroups;
+      _missingDepEntries = depAudit;
+      _availableUpdates = keptUpdates;
       _scanning = false;
     });
     _backfillRemoteModCategories(found, catalog.resolvedIds);
@@ -440,6 +479,251 @@ class _LocalModsPageState extends State<LocalModsPage> {
       }
     }
     return 0;
+  }
+
+  /// 一键检查全部本地模组在 N 网是否有新版本
+  Future<void> _checkAllModUpdates() async {
+    if (_checkingUpdates || _mods.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final inputs = _buildHealthInputs(_mods);
+    final checkableIds = inputs
+        .map((e) => e.effectiveNexusId)
+        .where((id) => id > 0)
+        .toSet()
+        .toList();
+    if (checkableIds.isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('当前本地模组均未携带 N 网编号，无法批量查更新。')),
+      );
+      return;
+    }
+
+    setState(() => _checkingUpdates = true);
+    try {
+      final briefs =
+          await widget.apiService.fetchModVersionsByIds(checkableIds);
+      if (!mounted) return;
+      // 顺便把拉回的官方分类写入缓存，进一步提升本地分类准确度
+      final catMap = <int, String>{};
+      briefs.forEach((id, info) {
+        if (info.categoryName.isNotEmpty) catMap[id] = info.categoryName;
+      });
+      if (catMap.isNotEmpty) {
+        await widget.settingsService.cacheModCategories(catMap);
+      }
+
+      final updates = LocalModHealthService.computeAvailableUpdates(
+        localMods: inputs,
+        remoteBriefs: briefs,
+      );
+      if (!mounted) return;
+      final catalog = _computeLocalCatalog(_mods);
+      setState(() {
+        _availableUpdates = updates;
+        _resolvedNexusIds = catalog.resolvedIds;
+        _modCategoryGroups = catalog.categoryGroups;
+        _checkingUpdates = false;
+        if (updates.isNotEmpty) {
+          _filterState = 4; // 自动切到「可更新」视图方便逐个处理
+        }
+      });
+
+      if (updates.isEmpty) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '已核对 ${checkableIds.length} 个已关联 N 网的模组，全部已是最新版本！',
+            ),
+          ),
+        );
+      } else {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '检测完成：发现 ${updates.length} 个模组有新版本！点击对应卡片即可前往原 MOD 下载更新。',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _checkingUpdates = false);
+      messenger.showSnackBar(SnackBar(content: Text('检查 MOD 更新失败：$e')));
+    }
+  }
+
+  /// 按名称或 UniqueID 直达/搜索 N 网原 MOD（供前置体检与红字急救箱一键补装使用）
+  Future<void> _searchAndJumpByKeywordOrId(
+    String nameOrUid, {
+    int? knownNexusId,
+  }) async {
+    if (knownNexusId != null && knownNexusId > 0) {
+      _pushDetail(knownNexusId);
+      return;
+    }
+    final mappedId = LocalModHealthService.knownNexusIdForUniqueId(nameOrUid);
+    if (mappedId != null && mappedId > 0) {
+      _pushDetail(mappedId);
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    final query = nameOrUid.contains('.')
+        ? LocalModHealthService.friendlyNameForUniqueId(nameOrUid)
+        : LocalModCatalogService.stripSubmoduleSuffixes(
+            LocalModCatalogService.extractOriginalEnglishName(nameOrUid),
+          );
+    try {
+      final res = await widget.apiService.fetchMods(keyword: query, count: 6);
+      if (!mounted) return;
+      if (res.mods.isNotEmpty) {
+        _pushDetail(res.mods.first.modId, initialMod: res.mods.first);
+      } else {
+        messenger.showSnackBar(
+          SnackBar(content: Text('暂未在 N 网找到「$query」，建议到 MOD 广场手动搜索')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('检索原 MOD 失败：$e')));
+    }
+  }
+
+  /// 通过文件夹名启停指定本地模组（供前置体检一键启用、红字急救箱一键禁用调用）
+  Future<void> _toggleModByFolderName(String folderName) async {
+    final idx = _mods.indexWhere((m) => m.folderName == folderName);
+    if (idx < 0) return;
+    await _toggleModEnabled(_mods[idx]);
+  }
+
+  /// 打开「本地模组缺失前置一键体检」弹窗
+  Future<void> _openMissingDepsSheet() async {
+    final list = _missingDepEntries.values.toList()
+      ..sort((a, b) => a.modName.toLowerCase().compareTo(b.modName.toLowerCase()));
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => MissingDepsAuditSheet(
+        entries: list,
+        zhNames: _zhNames,
+        onEnableDisabledMod: _toggleModByFolderName,
+        onOpenOrSearchDependency: (issue) => _searchAndJumpByKeywordOrId(
+          issue.requiredUniqueId,
+          knownNexusId: issue.knownNexusId,
+        ),
+      ),
+    );
+  }
+
+  /// 打开「SMAPI 红字崩溃急救箱」弹窗
+  Future<void> _openSmapiLogDoctorSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => SmapiLogDoctorSheet(
+        modsDir: _currentModsDir,
+        useAndroidShizuku: _useShizuku,
+        installedMods: _buildHealthInputs(_mods),
+        onDisableLocalMod: _toggleModByFolderName,
+        onSearchOrOpenMod: _searchAndJumpByKeywordOrId,
+      ),
+    );
+  }
+
+  /// 打开「模组方案 / 预设切换」弹窗
+  Future<void> _openModProfilesSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => ModProfilesSheet(
+        settingsService: widget.settingsService,
+        currentMods: _buildHealthInputs(_mods),
+        modsDir: _currentModsDir,
+        useAndroidShizuku: _useShizuku,
+        onAppliedSwitch: _refreshAll,
+      ),
+    );
+  }
+
+  /// 打开「一键导出 MOD 分享清单」弹窗
+  Future<void> _openShareListSheet() async {
+    final items = _mods
+        .map(
+          (m) => ShareModItem(
+            rawName: m.name,
+            zhName: _zhNames[m.folderName] ?? '',
+            version: m.version,
+            author: m.author,
+            categoryGroupId: _modCategoryGroups[m.folderName] ?? 'misc',
+            nexusId: m.nexusId > 0
+                ? m.nexusId
+                : (_resolvedNexusIds[m.folderName] ?? 0),
+            enabled: m.enabled,
+          ),
+        )
+        .toList();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => ModShareListSheet(items: items),
+    );
+  }
+
+  /// 打开集成式「模组配置中心」（集中调节全部支持 config.json 或 ConfigSchema 的本地 MOD）
+  Future<void> _openModConfigCenter({String? focusFolderName}) async {
+    final entries = _mods
+        .where((m) => m.probe.isConfigurable)
+        .map(
+          (m) => ConfigurableModEntry(
+            folderName: m.folderName,
+            rawName: m.name,
+            displayName: _zhNames[m.folderName]?.isNotEmpty == true
+                ? _zhNames[m.folderName]!
+                : m.name,
+            version: m.version,
+            author: m.author,
+            categoryLabel:
+                _categoryGroupLabel(_modCategoryGroups[m.folderName] ?? 'misc'),
+            enabled: m.enabled,
+            configRelPath: m.probe.configRelPath,
+            contentJsonRelPath: m.probe.contentJsonRelPath,
+            hasConfigSchema: m.probe.hasConfigSchema,
+            hasConfigBackup: m.probe.hasConfigBackup,
+          ),
+        )
+        .toList();
+
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => ModConfigCenterPage(
+          mods: entries,
+          modsDir: _currentModsDir,
+          useAndroidShizuku: _useShizuku,
+          translationService: widget.translationService,
+          autoTranslate: widget.settingsService.settings.autoTranslate,
+          initialFolderName: focusFolderName,
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      await _refreshAll();
+    }
+  }
+
+  /// 从手机或电脑本地导入外部下载的 MOD 压缩包（.zip / .rar / .7z）一键智能安装
+  Future<void> _importExternalArchive() async {
+    final count = await ModArchiveInstallHelper.pickAndInstallExternalArchives(
+      context: context,
+      settingsService: widget.settingsService,
+      installerService: widget.installerService,
+      onOpenModDetail: (id) => _pushDetail(id),
+    );
+    if (count > 0 && mounted) {
+      await _refreshAll();
+    }
   }
 
   /// 一键跳转到对应原 MOD 的详情页（5 级智能回源：精确 ID → 本地兄弟模组/下载/历史/收藏零网络反查 → 还原英文原名并多级退化搜索 N 网 + 同作者打分）
@@ -1431,6 +1715,12 @@ class _LocalModsPageState extends State<LocalModsPage> {
         final st = _auditResults[m.folderName]?.status;
         if (!m.enabled || st != LocalChineseStatus.missingChinese) return false;
       }
+      if (_filterState == 4 && !_availableUpdates.containsKey(m.folderName)) {
+        return false;
+      }
+      if (_filterState == 5 && !_missingDepEntries.containsKey(m.folderName)) {
+        return false;
+      }
       if (query.isNotEmpty) {
         final zhName = _zhNames[m.folderName] ?? '';
         final zhDesc = _zhDescs[m.folderName] ?? '';
@@ -1472,6 +1762,10 @@ class _LocalModsPageState extends State<LocalModsPage> {
                   LocalChineseStatus.missingChinese,
         )
         .length;
+    final updateCount = _availableUpdates.length;
+    final missingDepCount = _missingDepEntries.length;
+    final profileCount = widget.settingsService.modProfiles.length;
+    final configurableCount = _mods.where((m) => m.probe.isConfigurable).length;
     final theme = Theme.of(context);
 
     return Scaffold(
@@ -1583,6 +1877,82 @@ class _LocalModsPageState extends State<LocalModsPage> {
                         ),
                       ),
                       const SizedBox(height: 8),
+                      // 模组工具箱快捷横条（导入外部压缩包 / 查更新 / 红字急救箱 / 缺前置体检 / 模组方案 / 分享清单）
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            _buildToolboxChip(
+                              icon: Icons.file_upload_outlined,
+                              label: '导入压缩包',
+                              onTap: _importExternalArchive,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.tune_rounded,
+                              label: configurableCount > 0
+                                  ? '模组配置 ($configurableCount)'
+                                  : '模组配置',
+                              accentColor: configurableCount > 0
+                                  ? theme.colorScheme.primary
+                                  : null,
+                              onTap: _mods.isEmpty
+                                  ? null
+                                  : () => _openModConfigCenter(),
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.system_update_alt_rounded,
+                              label: _checkingUpdates
+                                  ? '检查更新中...'
+                                  : (updateCount > 0
+                                      ? '可更新 ($updateCount)'
+                                      : '查 MOD 更新'),
+                              loading: _checkingUpdates,
+                              accentColor: updateCount > 0
+                                  ? const Color(0xFF1B8A5A)
+                                  : null,
+                              onTap: _checkingUpdates
+                                  ? null
+                                  : _checkAllModUpdates,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.medical_services_outlined,
+                              label: '红字急救箱',
+                              accentColor: const Color(0xFFDC2626),
+                              onTap: _openSmapiLogDoctorSheet,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.account_tree_outlined,
+                              label: missingDepCount > 0
+                                  ? '缺前置 ($missingDepCount)'
+                                  : '前置体检',
+                              accentColor: missingDepCount > 0
+                                  ? const Color(0xFFDC2626)
+                                  : null,
+                              onTap: _openMissingDepsSheet,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.layers_outlined,
+                              label: profileCount > 0
+                                  ? '模组方案 ($profileCount)'
+                                  : '模组方案',
+                              onTap: _openModProfilesSheet,
+                            ),
+                            const SizedBox(width: 6),
+                            _buildToolboxChip(
+                              icon: Icons.ios_share_rounded,
+                              label: '分享清单',
+                              onTap:
+                                  _mods.isEmpty ? null : _openShareListSheet,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 6),
                       SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
@@ -1616,6 +1986,56 @@ class _LocalModsPageState extends State<LocalModsPage> {
                               onSelected: (_) =>
                                   setState(() => _filterState = 2),
                             ),
+                            if (updateCount > 0) ...[
+                              const SizedBox(width: 6),
+                              ChoiceChip(
+                                avatar: Icon(
+                                  Icons.system_update_alt_rounded,
+                                  size: 14,
+                                  color: _filterState == 4
+                                      ? theme.colorScheme.onSecondaryContainer
+                                      : const Color(0xFF1B8A5A),
+                                ),
+                                label: Text(
+                                  '可更新 ($updateCount)',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: _filterState == 4
+                                        ? null
+                                        : const Color(0xFF1B8A5A),
+                                  ),
+                                ),
+                                selected: _filterState == 4,
+                                onSelected: (_) =>
+                                    setState(() => _filterState = 4),
+                              ),
+                            ],
+                            if (missingDepCount > 0) ...[
+                              const SizedBox(width: 6),
+                              ChoiceChip(
+                                avatar: Icon(
+                                  Icons.account_tree_outlined,
+                                  size: 14,
+                                  color: _filterState == 5
+                                      ? theme.colorScheme.onSecondaryContainer
+                                      : const Color(0xFFDC2626),
+                                ),
+                                label: Text(
+                                  '缺前置 ($missingDepCount)',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: _filterState == 5
+                                        ? null
+                                        : const Color(0xFFB91C1C),
+                                  ),
+                                ),
+                                selected: _filterState == 5,
+                                onSelected: (_) =>
+                                    setState(() => _filterState = 5),
+                              ),
+                            ],
                             const SizedBox(width: 6),
                             ChoiceChip(
                               avatar: Icon(
@@ -1706,6 +2126,49 @@ class _LocalModsPageState extends State<LocalModsPage> {
                           ],
                         ),
                       ),
+                      if (missingDepCount > 0) ...[
+                        const SizedBox(height: 6),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: _openMissingDepsSheet,
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFDC2626)
+                                  .withValues(alpha: 0.09),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: const Color(0xFFDC2626)
+                                    .withValues(alpha: 0.30),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.account_tree_outlined,
+                                  size: 14,
+                                  color: Color(0xFFB91C1C),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '前置体检发现 $missingDepCount 个已启用模组缺少必需前置（或前置被禁用），点击一键排查修复 →',
+                                    style: const TextStyle(
+                                      fontSize: 11.2,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFFB91C1C),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                       if (missingZhCount > 0 && _filterState != 3) ...[
                         const SizedBox(height: 6),
                         InkWell(
@@ -1963,6 +2426,63 @@ class _LocalModsPageState extends State<LocalModsPage> {
     );
   }
 
+  Widget _buildToolboxChip({
+    required IconData icon,
+    required String label,
+    required VoidCallback? onTap,
+    Color? accentColor,
+    bool loading = false,
+  }) {
+    final theme = Theme.of(context);
+    final fg = accentColor ?? theme.colorScheme.onSurface;
+    final bg = accentColor != null
+        ? accentColor.withValues(alpha: 0.10)
+        : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.65);
+    final border = accentColor != null
+        ? accentColor.withValues(alpha: 0.32)
+        : theme.colorScheme.outlineVariant.withValues(alpha: 0.7);
+
+    return Material(
+      color: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(9),
+        side: BorderSide(color: border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loading)
+                SizedBox(
+                  width: 13,
+                  height: 13,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: fg,
+                  ),
+                )
+              else
+                Icon(icon, size: 14, color: fg),
+              const SizedBox(width: 4.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: fg,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildModTile(LocalInstalledMod mod) {
     final theme = Theme.of(context);
     final autoZh = widget.settingsService.settings.autoTranslate;
@@ -1974,6 +2494,8 @@ class _LocalModsPageState extends State<LocalModsPage> {
         (zhDesc != null && zhDesc.isNotEmpty) ? zhDesc : mod.description;
     final isJumping = _resolvingJump.contains(mod.folderName);
     final audit = _auditResults[mod.folderName];
+    final updateInfo = _availableUpdates[mod.folderName];
+    final depEntry = _missingDepEntries[mod.folderName];
     final isMissingZh = audit?.status == LocalChineseStatus.missingChinese;
     final isMachineZh =
         audit?.status == LocalChineseStatus.machineTranslatedChinese;
@@ -2078,6 +2600,59 @@ class _LocalModsPageState extends State<LocalModsPage> {
                       ),
                     ),
                   ),
+                  if (updateInfo != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1B8A5A).withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.arrow_upward_rounded,
+                            size: 11,
+                            color: Color(0xFF1B8A5A),
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            '新版 v${updateInfo.remoteVersion}',
+                            style: const TextStyle(
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF1B8A5A),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (depEntry != null && depEntry.hasIssues)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: _openMissingDepsSheet,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFDC2626).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '缺前置 (${depEntry.issues.length})',
+                          style: const TextStyle(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFB91C1C),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (mod.nexusId > 0)
                     Container(
                       padding: const EdgeInsets.symmetric(
@@ -2299,7 +2874,9 @@ class _LocalModsPageState extends State<LocalModsPage> {
                     padding: EdgeInsets.zero,
                     iconSize: 18,
                     onSelected: (act) {
-                      if (act == 'localize_name') {
+                      if (act == 'config') {
+                        _openModConfigCenter(focusFolderName: mod.folderName);
+                      } else if (act == 'localize_name') {
                         _batchLocalizeManifestNames([mod]);
                       } else if (act == 'restore_name') {
                         _batchRestoreManifestNames([mod]);
@@ -2310,6 +2887,11 @@ class _LocalModsPageState extends State<LocalModsPage> {
                       }
                     },
                     itemBuilder: (_) => [
+                      if (mod.probe.isConfigurable)
+                        const PopupMenuItem(
+                          value: 'config',
+                          child: Text('调整模组参数配置 (config.json)'),
+                        ),
                       if (!mod.probe.hasManifestBackup &&
                           mod.probe.manifestRelPath.isNotEmpty &&
                           !widget.translationService.isMostlyChinese(mod.name))

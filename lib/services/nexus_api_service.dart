@@ -178,6 +178,77 @@ class NexusApiService {
     return result;
   }
 
+  /// 批量按 MOD 编号列表轻量查询远端最新版本、更新时间、名称与分类（每批 25 个，用于本地模组一键查更新）
+  Future<
+      Map<
+          int,
+          ({
+            int modId,
+            String name,
+            String version,
+            String categoryName,
+            DateTime? updatedAt,
+          })>> fetchModVersionsByIds(List<int> modIds) async {
+    final uniqueIds = modIds.where((id) => id > 0).toSet().toList();
+    if (uniqueIds.isEmpty) return const {};
+
+    final result = <int,
+        ({
+          int modId,
+          String name,
+          String version,
+          String categoryName,
+          DateTime? updatedAt,
+        })>{};
+    const batchSize = 25;
+    for (int i = 0; i < uniqueIds.length; i += batchSize) {
+      final chunk = uniqueIds.sublist(
+        i,
+        (i + batchSize) > uniqueIds.length ? uniqueIds.length : i + batchSize,
+      );
+      final idOrFilters = chunk
+          .map((id) => '{ value: "$id", op: EQUALS }')
+          .join(', ');
+      final query = '''
+      query FetchModVersionsBatch {
+        mods(
+          filter: {
+            op: AND
+            gameId: { value: "$stardewGameId", op: EQUALS }
+            filter: [{ op: OR, modId: [$idOrFilters] }]
+          }
+          count: ${chunk.length}
+        ) {
+          nodes {
+            modId
+            name
+            version
+            updatedAt
+            modCategory {
+              name
+            }
+          }
+        }
+      }
+      ''';
+      final data = await _postGraphql(query);
+      final nodes = (data['mods']?['nodes'] as List<dynamic>?) ?? const [];
+      for (final node in nodes) {
+        if (node is! Map<String, dynamic>) continue;
+        final id = int.tryParse(node['modId']?.toString() ?? '') ?? 0;
+        if (id <= 0) continue;
+        result[id] = (
+          modId: id,
+          name: (node['name'] ?? '').toString().trim(),
+          version: (node['version'] ?? '').toString().trim(),
+          categoryName: (node['modCategory']?['name'] ?? '').toString().trim(),
+          updatedAt: DateTime.tryParse(node['updatedAt']?.toString() ?? ''),
+        );
+      }
+    }
+    return result;
+  }
+
   /// 从 MOD 英文名中提取最具主题区分度的 1~2 个核心关键词（供「类似 MOD」推荐检索）
   static List<String> extractSimilarityKeywords(String rawName) {
     final cleaned = rawName

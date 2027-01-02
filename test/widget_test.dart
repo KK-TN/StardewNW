@@ -11,13 +11,18 @@ import 'package:stardew_nw/services/app_update_service.dart';
 import 'package:stardew_nw/services/asset_patch_service.dart';
 import 'package:stardew_nw/services/installed_mod_matcher.dart';
 import 'package:stardew_nw/services/local_mod_catalog_service.dart';
+import 'package:stardew_nw/services/local_mod_health_service.dart';
 import 'package:stardew_nw/services/local_mod_patcher_service.dart';
+import 'package:stardew_nw/services/mod_config_editor_service.dart';
 import 'package:stardew_nw/services/mod_conflict_service.dart';
 import 'package:stardew_nw/services/mod_export_service.dart';
 import 'package:stardew_nw/services/mod_localization_service.dart';
+import 'package:stardew_nw/services/mod_profile_service.dart';
+import 'package:stardew_nw/services/mod_share_list_service.dart';
 import 'package:stardew_nw/services/nexus_api_service.dart';
 import 'package:stardew_nw/services/settings_service.dart';
 import 'package:stardew_nw/services/smapi_compat_service.dart';
+import 'package:stardew_nw/services/smapi_log_analyzer_service.dart';
 import 'package:stardew_nw/services/system_proxy_service.dart';
 import 'package:stardew_nw/services/translation_service.dart';
 import 'package:stardew_nw/ui/pages/nexus_webview_page.dart';
@@ -1707,6 +1712,507 @@ Fixed a crash in 1.6.
       final svc2 = SettingsService();
       await svc2.init();
       expect(svc2.getCachedModCategory(16220), 'Portraits');
+    });
+  });
+
+  group('LocalModHealthService 批量查 MOD 更新与缺失前置一键体检测试', () {
+    test('语义化版本号对比精准兼容 v 前缀、缺段补零与预发布版本，绝不误报', () {
+      expect(LocalModHealthService.isRemoteVersionNewer('2.9.1', '2.9.0'), isTrue);
+      expect(LocalModHealthService.isRemoteVersionNewer('1.15.11', '1.15.9'), isTrue);
+      expect(LocalModHealthService.isRemoteVersionNewer('1.6.0', '1.6.0-beta.2'), isTrue);
+      expect(LocalModHealthService.isRemoteVersionNewer('1.6.0-beta.3', '1.6.0-beta.2'), isTrue);
+      expect(LocalModHealthService.isRemoteVersionNewer('1.6.0', '1.6'), isFalse);
+      expect(LocalModHealthService.isRemoteVersionNewer('v2.9.1', '2.9.1'), isFalse);
+      expect(LocalModHealthService.isRemoteVersionNewer('2.8.0', '2.9.1'), isFalse);
+
+      final updates = LocalModHealthService.computeAvailableUpdates(
+        localMods: const [
+          LocalModHealthInput(
+            folderName: 'ContentPatcher',
+            name: 'Content Patcher',
+            version: '2.8.0',
+            uniqueId: 'Pathoschild.ContentPatcher',
+            effectiveNexusId: 1915,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'LookupAnything',
+            name: 'Lookup Anything',
+            version: '1.55.0',
+            uniqueId: 'Pathoschild.LookupAnything',
+            effectiveNexusId: 541,
+            enabled: true,
+          ),
+        ],
+        remoteBriefs: {
+          1915: (
+            modId: 1915,
+            name: 'Content Patcher',
+            version: '2.9.1',
+            categoryName: 'Modding Tools',
+            updatedAt: DateTime(2027, 1, 1),
+          ),
+          541: (
+            modId: 541,
+            name: 'Lookup Anything',
+            version: '1.55.0',
+            categoryName: 'User Interface',
+            updatedAt: DateTime(2026, 12, 1),
+          ),
+        },
+      );
+      expect(updates.keys, ['ContentPatcher']);
+      expect(updates['ContentPatcher']?.remoteVersion, '2.9.1');
+    });
+
+    test('缺失前置体检严格忽略 IsRequired:false 可选依赖，并区分未安装与本地已禁用前置', () async {
+      // 1. 真实临时磁盘探测：ContentPackFor(必选) + SpaceCore(必选) + GMCM(IsRequired:false 可选)
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_deps_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'MyExpansion'));
+        await modDir.create(recursive: true);
+        await File(p.join(modDir.path, 'manifest.json')).writeAsString('''
+{
+  "Name": "My Expansion",
+  "UniqueID": "Dev.MyExpansion",
+  "Version": "1.0.0",
+  "ContentPackFor": { "UniqueID": "Pathoschild.ContentPatcher" },
+  "Dependencies": [
+    { "UniqueID": "spacechase0.SpaceCore" },
+    { "UniqueID": "spacechase0.GenericModConfigMenu", "IsRequired": false }
+  ]
+}
+''');
+        final probe = await ModLocalizationService.probeLocalDirectory(modDir);
+        expect(
+          probe.requiredDependencyUniqueIds,
+          containsAll(['Pathoschild.ContentPatcher', 'spacechase0.SpaceCore']),
+        );
+        expect(
+          probe.requiredDependencyUniqueIds,
+          isNot(contains('spacechase0.GenericModConfigMenu')),
+        );
+
+        // 2. 体检验证：ContentPatcher 被禁用 -> disabledLocally；SpaceCore 未装 -> notInstalled (#1348)
+        final audit = LocalModHealthService.auditMissingDependencies([
+          LocalModHealthInput(
+            folderName: 'MyExpansion',
+            name: 'My Expansion',
+            version: '1.0.0',
+            uniqueId: 'Dev.MyExpansion',
+            effectiveNexusId: 0,
+            enabled: true,
+            allUniqueIds: probe.allUniqueIds,
+            requiredDependencyUniqueIds: probe.requiredDependencyUniqueIds,
+          ),
+          const LocalModHealthInput(
+            folderName: '.ContentPatcher',
+            name: 'Content Patcher',
+            version: '2.9.1',
+            uniqueId: 'Pathoschild.ContentPatcher',
+            effectiveNexusId: 1915,
+            enabled: false,
+            allUniqueIds: ['Pathoschild.ContentPatcher'],
+          ),
+        ]);
+        expect(audit.containsKey('MyExpansion'), isTrue);
+        final issues = audit['MyExpansion']!.issues;
+        expect(issues.length, 2);
+        final cpIssue = issues.firstWhere(
+          (i) => i.requiredUniqueId == 'Pathoschild.ContentPatcher',
+        );
+        expect(cpIssue.kind, MissingDepKind.disabledLocally);
+        expect(cpIssue.disabledFolderName, '.ContentPatcher');
+
+        final scIssue = issues.firstWhere(
+          (i) => i.requiredUniqueId == 'spacechase0.SpaceCore',
+        );
+        expect(scIssue.kind, MissingDepKind.notInstalled);
+        expect(scIssue.knownNexusId, 1348);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+  });
+
+  group('SmapiLogAnalyzerService SMAPI 日志红字崩溃急救箱测试', () {
+    test('能精准解析环境信息、Skipped mods 各类原因、聚合红字 ERROR 报错与可更新清单', () {
+      const sampleLog = '''
+[12:01:00 INFO  SMAPI] SMAPI 4.1.10 with Stardew Valley 1.6.15 on Microsoft Windows 11
+[12:01:02 INFO  SMAPI] Loaded 42 mods:
+[12:01:03 ERROR SMAPI] Skipped mods
+[12:01:03 ERROR SMAPI] --------------------------------------------------
+[12:01:03 ERROR SMAPI]    These mods could not be added to your game.
+[12:01:03 ERROR SMAPI]    - Ridgeside Village 2.5.10 because it requires mods which aren't installed (spacechase0.SpaceCore).
+[12:01:03 ERROR SMAPI]    - OldBrokenMod 1.0.0 because it's no longer compatible. Please check for a new version at https://smapi.io/mods
+[12:01:03 ERROR SMAPI]    - RobinNoTattoo because it contains files, but none of them are manifest.json.
+[12:01:03 ERROR SMAPI]    - Automate 2.0 because you have multiple copies of this mod installed.
+[12:01:05 ALERT SMAPI] You can update 1 mods:
+[12:01:05 ALERT SMAPI]    Content Patcher 2.9.1: https://www.nexusmods.com/stardewvalley/mods/1915 (you have 2.8.0)
+[12:02:10 ERROR Content Patcher] Failed parsing content.json: JsonReaderException at line 12
+[12:02:11 ERROR Content Patcher] Failed parsing content.json: JsonReaderException at line 12
+[12:02:12 ERROR BadMod] Mod crashed on tick: System.NullReferenceException: Object reference not set
+''';
+      final report = SmapiLogAnalyzerService.analyzeLogText(
+        sampleLog,
+        installedMods: const [
+          LocalModHealthInput(
+            folderName: 'OldBrokenMod',
+            name: 'OldBrokenMod',
+            version: '1.0.0',
+            uniqueId: 'Dev.OldBrokenMod',
+            effectiveNexusId: 0,
+            enabled: true,
+          ),
+        ],
+      );
+
+      expect(report.smapiVersion, '4.1.10');
+      expect(report.gameVersion, '1.6.15');
+      expect(report.loadedModsCount, 42);
+      expect(report.isHealthy, isFalse);
+
+      expect(
+        report.issues.any(
+          (i) =>
+              i.type == SmapiLogIssueType.missingDependency &&
+              i.missingDepIds.contains('spacechase0.SpaceCore'),
+        ),
+        isTrue,
+      );
+      final incompat = report.issues
+          .firstWhere((i) => i.type == SmapiLogIssueType.incompatible);
+      expect(incompat.matchedFolderName, 'OldBrokenMod');
+      expect(incompat.matchedEnabled, isTrue);
+
+      expect(
+        report.issues.any((i) => i.type == SmapiLogIssueType.invalidStructure),
+        isTrue,
+      );
+      expect(
+        report.issues.any((i) => i.type == SmapiLogIssueType.duplicateMod),
+        isTrue,
+      );
+      final cpErr = report.issues.firstWhere(
+        (i) =>
+            i.type == SmapiLogIssueType.runtimeError &&
+            i.modName == 'Content Patcher',
+      );
+      expect(cpErr.occurrences, 2);
+      expect(cpErr.zhTitle, contains('JSON'));
+
+      expect(report.updateHints.length, 1);
+      expect(report.updateHints.first.latestVersion, '2.9.1');
+      expect(report.buildReadableSummary(), contains('SMAPI 日志诊断报告'));
+    });
+  });
+
+  group('ModProfileService 模组方案预设与 ModShareListService 分享清单导出测试', () {
+    test('能保存方案、精确计算切换差异并在真实目录批量启停，同时持久化至 SettingsService', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_prof_');
+      try {
+        await Directory(p.join(tmpDir.path, 'ContentPatcher')).create();
+        await Directory(p.join(tmpDir.path, 'SVE')).create();
+        await Directory(p.join(tmpDir.path, '.TractorMod')).create();
+
+        const currentMods = [
+          LocalModHealthInput(
+            folderName: 'ContentPatcher',
+            name: 'Content Patcher',
+            version: '2.9.1',
+            uniqueId: 'Pathoschild.ContentPatcher',
+            effectiveNexusId: 1915,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: 'SVE',
+            name: 'Stardew Valley Expanded',
+            version: '1.15.11',
+            uniqueId: 'FlashShifter.SVE',
+            effectiveNexusId: 3753,
+            enabled: true,
+          ),
+          LocalModHealthInput(
+            folderName: '.TractorMod',
+            name: 'Tractor Mod',
+            version: '4.19.0',
+            uniqueId: 'Pathoschild.TractorMod',
+            effectiveNexusId: 1401,
+            enabled: false,
+          ),
+        ];
+
+        // 构造一个「联机轻量档」：只要 ContentPatcher + TractorMod，不要 SVE
+        final coopProfile = ModProfilePreset(
+          id: 'prof_coop',
+          name: '好友联机轻量档',
+          note: '关闭大型扩展',
+          enabledUniqueIds: const [
+            'pathoschild.contentpatcher',
+            'pathoschild.tractormod',
+          ],
+          enabledFolderRoots: const ['contentpatcher', 'tractormod'],
+          createdAt: DateTime(2027, 1, 2),
+          updatedAt: DateTime(2027, 1, 2),
+        );
+
+        final diff = ModProfileService.computeSwitchDiff(
+          profile: coopProfile,
+          currentMods: currentMods,
+        );
+        expect(diff.isAlreadyMatching, isFalse);
+        expect(diff.toEnableFolders, ['.TractorMod']);
+        expect(diff.toDisableFolders, ['SVE']);
+
+        final applied = await ModProfileService.applyProfileSwitch(
+          diff: diff,
+          modsDir: tmpDir.path,
+          useAndroidShizuku: false,
+        );
+        expect(applied.succeeded, 2);
+        expect(applied.failed, 0);
+        expect(await Directory(p.join(tmpDir.path, 'TractorMod')).exists(), isTrue);
+        expect(await Directory(p.join(tmpDir.path, '.SVE')).exists(), isTrue);
+
+        // SettingsService 持久化读写验证
+        SharedPreferences.setMockInitialValues({});
+        final svc = SettingsService();
+        await svc.init();
+        await svc.saveModProfile(coopProfile);
+        expect(svc.modProfiles.length, 1);
+
+        final svc2 = SettingsService();
+        await svc2.init();
+        expect(svc2.modProfiles.length, 1);
+        expect(svc2.modProfiles.first.name, '好友联机轻量档');
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('一键导出 MOD 分享清单能按大厅分类分组并输出社区纯文本与 Markdown 格式', () {
+      const items = [
+        ShareModItem(
+          rawName: 'Stardew Valley Expanded',
+          zhName: '星露谷物语扩展',
+          version: '1.15.11',
+          author: 'FlashShifter',
+          categoryGroupId: 'expansions',
+          nexusId: 3753,
+          enabled: true,
+        ),
+        ShareModItem(
+          rawName: '青梅竹马卡洛琳 - 肖像 (Childhood Sweetheart Caroline - Portrait)',
+          zhName: '青梅竹马卡洛琳 - 肖像',
+          version: '1.0.0',
+          author: 'sorkrim',
+          categoryGroupId: 'characters',
+          nexusId: 16220,
+          enabled: true,
+        ),
+        ShareModItem(
+          rawName: 'Disabled Mod',
+          zhName: '已禁用的模组',
+          version: '1.0',
+          author: 'Test',
+          categoryGroupId: 'misc',
+          nexusId: 999,
+          enabled: false,
+        ),
+      ];
+
+      final community = ModShareListService.generateShareText(
+        items: items,
+        format: ModShareFormat.communityText,
+        enabledOnly: true,
+        generatedAt: DateTime(2027, 1, 2),
+      );
+      expect(community, contains('共 2 个已启用'));
+      expect(community, contains('【扩展与剧情 · 1】'));
+      expect(community, contains('星露谷物语扩展 (Stardew Valley Expanded) v1.15.11 [N网#3753]'));
+      expect(community, contains('【人物与肖像 · 1】'));
+      expect(community, isNot(contains('Disabled Mod')));
+
+      final md = ModShareListService.generateShareText(
+        items: items,
+        format: ModShareFormat.markdown,
+        enabledOnly: false,
+        generatedAt: DateTime(2027, 1, 2),
+      );
+      expect(md, contains('共收录 **3** 个本地 MOD'));
+      expect(
+        md,
+        contains('[Nexus #3753](https://www.nexusmods.com/stardewvalley/mods/3753)'),
+      );
+      expect(md, contains('`已禁用`'));
+    });
+  });
+
+  group('ModConfigEditorService 集成式可视化模组配置中心测试', () {
+    test('未进游戏仅有 Content Patcher ConfigSchema 也能可视化预设并自动生成合法 config.json', () async {
+      expect(
+        ModConfigEditorService.splitHumanKey('EnableWateringCan'),
+        'Enable Watering Can',
+      );
+      expect(
+        ModConfigEditorService.splitHumanKey('tractor_radius'),
+        'tractor radius',
+      );
+
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_cfg_cp_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'CarolinePortrait'));
+        await modDir.create(recursive: true);
+        await File(p.join(modDir.path, 'manifest.json')).writeAsString(
+          '{"Name":"Caroline Portrait","UniqueID":"Dev.CarolinePortrait","Version":"1.0.0"}',
+        );
+        await File(p.join(modDir.path, 'content.json')).writeAsString('''
+{
+  "Format": "2.0.0",
+  "ConfigSchema": {
+    "HairStyle": {
+      "AllowValues": "Short, Long, Ponytail",
+      "Default": "Long",
+      "Section": "Appearance",
+      "Description": "Choose Caroline hair style"
+    },
+    "EnableSwimsuit": {
+      "AllowValues": "true, false",
+      "Default": "false",
+      "Section": "Appearance"
+    },
+    "ActiveSeasons": {
+      "AllowValues": "Spring, Summer, Fall, Winter",
+      "AllowMultiple": true,
+      "Default": "Spring, Summer"
+    }
+  },
+  "Changes": []
+}
+''');
+        final probe = await ModLocalizationService.probeLocalDirectory(modDir);
+        expect(probe.hasConfigSchema, isTrue);
+        expect(probe.configRelPath, isEmpty);
+        expect(probe.isConfigurable, isTrue);
+
+        final doc = await ModConfigEditorService.loadModConfig(
+          modsDir: tmpDir.path,
+          folderName: 'CarolinePortrait',
+          configRelPath: probe.configRelPath,
+          contentJsonRelPath: probe.contentJsonRelPath,
+          hasConfigBackup: probe.hasConfigBackup,
+          useAndroidShizuku: false,
+        );
+        expect(doc.configFileExists, isFalse);
+        expect(doc.hasSchema, isTrue);
+        expect(doc.fields.length, 3);
+
+        final hair = doc.fields.firstWhere((f) => f.keyName == 'HairStyle');
+        expect(hair.type, ModConfigFieldType.singleChoice);
+        expect(hair.allowedValues, ['Short', 'Long', 'Ponytail']);
+        expect(hair.value, 'Long');
+        hair.value = 'Ponytail';
+
+        final swim = doc.fields.firstWhere((f) => f.keyName == 'EnableSwimsuit');
+        expect(swim.type, ModConfigFieldType.boolean);
+        expect(swim.value, isFalse);
+        swim.value = true;
+
+        final seasons =
+            doc.fields.firstWhere((f) => f.keyName == 'ActiveSeasons');
+        expect(seasons.type, ModConfigFieldType.multiChoice);
+        seasons.value = ['Spring', 'Fall'];
+
+        final ok = await ModConfigEditorService.saveModConfig(
+          modsDir: tmpDir.path,
+          doc: doc,
+          useAndroidShizuku: false,
+        );
+        expect(ok, isTrue);
+
+        final generated = File(p.join(modDir.path, 'config.json'));
+        expect(await generated.exists(), isTrue);
+        final text = await generated.readAsString();
+        expect(text, contains('"HairStyle": "Ponytail"'));
+        expect(text, contains('"EnableSwimsuit": "true"'));
+        expect(text, contains('"ActiveSeasons": "Spring, Fall"'));
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
+    });
+
+    test('C# 模组嵌套 config.json 严格保留原生数字/布尔类型、自动备份并支持 100% 无损还原', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('stardewnw_cfg_cs_');
+      try {
+        final modDir = Directory(p.join(tmpDir.path, 'TractorMod'));
+        await modDir.create(recursive: true);
+        const origConfig = '''
+{
+  "Distance": 1,
+  "TractorSpeed": -2.5,
+  "HighlightRadius": true,
+  "Controls": {
+    "SummonTractor": "BackSpace"
+  }
+}
+''';
+        final cfgFile = File(p.join(modDir.path, 'config.json'));
+        await cfgFile.writeAsString(origConfig);
+
+        final probe = await ModLocalizationService.probeLocalDirectory(modDir);
+        expect(probe.configRelPath, 'config.json');
+        expect(probe.isConfigurable, isTrue);
+
+        final doc = await ModConfigEditorService.loadModConfig(
+          modsDir: tmpDir.path,
+          folderName: 'TractorMod',
+          configRelPath: probe.configRelPath,
+          contentJsonRelPath: probe.contentJsonRelPath,
+          hasConfigBackup: probe.hasConfigBackup,
+          useAndroidShizuku: false,
+        );
+        expect(doc.configFileExists, isTrue);
+
+        final dist = doc.fields.firstWhere((f) => f.keyName == 'Distance');
+        expect(dist.type, ModConfigFieldType.integer);
+        dist.value = 3;
+
+        final speed = doc.fields.firstWhere((f) => f.keyName == 'TractorSpeed');
+        expect(speed.type, ModConfigFieldType.decimal);
+        speed.value = 1.5;
+
+        final keyField =
+            doc.fields.firstWhere((f) => f.keyName == 'SummonTractor');
+        expect(keyField.section, 'Controls');
+        keyField.value = 'F2';
+
+        final saved = await ModConfigEditorService.saveModConfig(
+          modsDir: tmpDir.path,
+          doc: doc,
+          useAndroidShizuku: false,
+        );
+        expect(saved, isTrue);
+
+        // 校验首次自动备份已创建，且写回类型仍为原生 int/double/bool
+        expect(await File('${cfgFile.path}.stardewnw_orig').exists(), isTrue);
+        final writtenText = await cfgFile.readAsString();
+        expect(writtenText, contains('"Distance": 3'));
+        expect(writtenText, contains('"TractorSpeed": 1.5'));
+        expect(writtenText, contains('"HighlightRadius": true'));
+        expect(writtenText, contains('"SummonTractor": "F2"'));
+
+        // 一键还原原版备份
+        final restored = await ModConfigEditorService.restoreBackupConfig(
+          modsDir: tmpDir.path,
+          doc: doc,
+          useAndroidShizuku: false,
+        );
+        expect(restored, isTrue);
+        expect(await cfgFile.readAsString(), origConfig);
+        expect(await File('${cfgFile.path}.stardewnw_orig').exists(), isFalse);
+      } finally {
+        await tmpDir.delete(recursive: true);
+      }
     });
   });
 }

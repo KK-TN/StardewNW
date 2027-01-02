@@ -84,7 +84,7 @@ class MainActivity : FlutterActivity() {
             .daemon(false)
             .processNameSuffix("smapi_file_service")
             .debuggable(false)
-            .version(11)
+            .version(12)
     }
 
     private fun ensureShizukuService(): ISmapiFileService {
@@ -384,6 +384,20 @@ class MainActivity : FlutterActivity() {
                                 runOnUiThread { result.success(ok) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("SHIZUKU_RESTORE_ERR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "shizukuReadSmapiErrorLog" -> {
+                        val modsDir = call.argument<String>("modsDir")
+                            ?: "/storage/emulated/0/Android/data/abc.smapi.gameloader/files/Mods"
+                        ioExecutor.execute {
+                            try {
+                                val svc = ensureShizukuService()
+                                val json = svc.readSmapiErrorLog(modsDir)
+                                runOnUiThread { result.success(json) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("SHIZUKU_LOG_ERR", e.message, null) }
                             }
                         }
                     }

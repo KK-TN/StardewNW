@@ -14,4 +14,5 @@ interface ISmapiFileService {
     String readModTextFile(String modsDirPath, String folderName, String relPath) = 10;
     boolean writeModTextFile(String modsDirPath, String folderName, String relPath, String content, boolean backupIfAbsent) = 11;
     boolean restoreOrDeleteModFile(String modsDirPath, String folderName, String relPath, boolean restoreFromBackup) = 12;
+    String readSmapiErrorLog(String modsDirPath) = 13;
 }

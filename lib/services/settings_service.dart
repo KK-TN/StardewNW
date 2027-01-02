@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/mod_models.dart';
+import 'mod_profile_service.dart';
 
 /// 账号快照合并结果统计
 class AccountMergeStats {
@@ -36,6 +37,7 @@ class SettingsService extends ChangeNotifier {
   static const _kUserProfile = 'nexus_user_profile_v1';
   static const _kWebDavConfig = 'webdav_sync_config_v1';
   static const _kModCategoryCache = 'local_mod_category_cache_v1';
+  static const _kModProfiles = 'local_mod_profiles_v1';
 
   // 旧版全局键（升级 v1.7.0 时自动迁移到当前账号分仓，绝不丢失已有数据）
   static const _kLegacyFavorites = 'favorite_mods_v1';
@@ -55,6 +57,7 @@ class SettingsService extends ChangeNotifier {
   final List<Map<String, dynamic>> _history = [];
   final Set<int> _endorsedModIds = {};
   final Map<int, String> _modCategoryCache = {};
+  final List<ModProfilePreset> _modProfiles = [];
 
   /// 外部监听回调：账号数据变更时通知自动云同步服务（带防抖）
   VoidCallback? onAccountDataMutated;
@@ -68,6 +71,7 @@ class SettingsService extends ChangeNotifier {
   String get activeAccountKey => _activeBucketKey;
   List<DownloadedModRecord> get downloads => List.unmodifiable(_downloads);
   List<Map<String, dynamic>> get browsingHistory => List.unmodifiable(_history);
+  List<ModProfilePreset> get modProfiles => List.unmodifiable(_modProfiles);
 
   /// 所有已收藏 MOD 的基本信息列表（按最近收藏倒序）
   List<Map<String, dynamic>> get favoriteItems =>
@@ -141,6 +145,31 @@ class SettingsService extends ChangeNotifier {
     await _prefs?.setString(_kModCategoryCache, jsonEncode(serialized));
   }
 
+  /// 保存或更新一个本地模组预设方案（按 ID 去重置顶并持久化）
+  Future<void> saveModProfile(ModProfilePreset profile) async {
+    final idx = _modProfiles.indexWhere((p) => p.id == profile.id);
+    if (idx >= 0) {
+      _modProfiles[idx] = profile;
+    } else {
+      _modProfiles.insert(0, profile);
+    }
+    await _prefs?.setString(
+      _kModProfiles,
+      jsonEncode(_modProfiles.map((e) => e.toJson()).toList()),
+    );
+    notifyListeners();
+  }
+
+  /// 删除指定 ID 的本地模组预设方案
+  Future<void> deleteModProfile(String id) async {
+    _modProfiles.removeWhere((p) => p.id == id);
+    await _prefs?.setString(
+      _kModProfiles,
+      jsonEncode(_modProfiles.map((e) => e.toJson()).toList()),
+    );
+    notifyListeners();
+  }
+
   /// 初始化并从本地磁盘加载全局设置与当前账号独立分仓数据
   Future<void> init({SharedPreferences? prefsOverride}) async {
     _prefs = prefsOverride ?? await SharedPreferences.getInstance();
@@ -191,6 +220,22 @@ class SettingsService extends ChangeNotifier {
               _modCategoryCache[id] = cat;
             }
           });
+        }
+      } catch (_) {}
+    }
+
+    final profilesRaw = _prefs?.getString(_kModProfiles);
+    if (profilesRaw != null && profilesRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(profilesRaw);
+        if (decoded is List) {
+          _modProfiles
+            ..clear()
+            ..addAll(
+              decoded
+                  .whereType<Map<String, dynamic>>()
+                  .map(ModProfilePreset.fromJson),
+            );
         }
       } catch (_) {}
     }
